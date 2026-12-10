@@ -18,7 +18,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
-use crate::mm::frame::{alloc_frame, FRAME_SIZE};
+use crate::mm::frame::{alloc_frame, dealloc_frame, FRAME_SIZE, PhysFrame};
 
 /// Bytes of metadata kept ahead of every block's data.
 const HEADER: usize = 16;
@@ -98,9 +98,48 @@ unsafe impl GlobalAlloc for KernelHeap {
             cur = next;
         }
 
-        // The bump path serves one frame region at a time, so it cannot satisfy
-        // a request larger than a single frame; the free list above may still.
+        // Requests above one frame: the free list above may still serve them,
+        // otherwise bump a physically contiguous run of frames.
         if need > FRAME_SIZE {
+            const MAX_RUN: usize = 64; // 256 KiB per allocation
+            if need > MAX_RUN * FRAME_SIZE {
+                return core::ptr::null_mut();
+            }
+            let mut got = [0usize; MAX_RUN];
+            for _ in 0..32 {
+                let first = match alloc_frame() {
+                    Some(f) => f.addr(),
+                    None => return core::ptr::null_mut(),
+                };
+                got[0] = first;
+                let mut n = 1;
+                let mut end = first + FRAME_SIZE;
+                let mut ok = true;
+                while end - first < need {
+                    match alloc_frame() {
+                        Some(f) if f.addr() == end => {
+                            got[n] = f.addr();
+                            n += 1;
+                            end += FRAME_SIZE;
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    // The run's tail (under one frame) is left unused; the next
+                    // allocation starts a fresh region.
+                    *self.bump.get() = 0;
+                    *self.bump_end.get() = 0;
+                    wr(first + 8, need | ALLOCATED);
+                    return (first + HEADER) as *mut u8;
+                }
+                for &a in &got[..n] {
+                    dealloc_frame(PhysFrame(a));
+                }
+            }
             return core::ptr::null_mut();
         }
 
