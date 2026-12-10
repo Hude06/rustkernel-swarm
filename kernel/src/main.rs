@@ -7,6 +7,7 @@
 #![no_std]
 #![no_main]
 
+mod arch;
 mod boot;
 mod serial;
 mod syscall;
@@ -21,9 +22,19 @@ pub const BANNER: &str = "rustkernel: boot ok";
 pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::init();
     println!("{BANNER}");
+    arch::init();
+    let t = arch::self_test();
+    println!(
+        "rustkernel: arch: GDT, TSS (tr {:#x}) and IDT loaded, cs {:#x}, int3 round trip {}: {}",
+        t.tr,
+        t.cs,
+        t.breakpoints,
+        if t.ok() { "ok" } else { "FAILED" }
+    );
     match unsafe { boot::parse(start_info) } {
         Some(info) => {
             println!("rustkernel: cmdline \"{}\"", info.cmdline);
+            fault_on_request(info.cmdline);
             let usable: u64 = info.memmap.iter().filter(|e| e.kind == 1).map(|e| e.size).sum();
             println!("rustkernel: {} memory map entries, {} MiB usable", info.memmap.len(), usable >> 20);
             match info.initrd {
@@ -36,6 +47,24 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     println!("rustkernel: {} syscalls known, 0 implemented", syscall::table::COUNT);
     println!("rustkernel: no init support yet, halting");
     halt()
+}
+
+/// `rk.fault=pf|ud|gp` on the command line raises that exception on purpose, to show the
+/// exception handlers' report (vector, error code, RIP, CR2). Checks never pass it.
+fn fault_on_request(cmdline: &str) {
+    let Some(kind) = cmdline.split(' ').find_map(|w| w.strip_prefix("rk.fault=")) else { return };
+    println!("rustkernel: raising {kind} on request (rk.fault)");
+    // SAFETY: each arm faults on purpose; the handler reports and halts, so nothing after runs.
+    unsafe {
+        match kind {
+            // Only the first 4 GiB are mapped (boot.rs), so this read page-faults.
+            "pf" => _ = core::ptr::read_volatile(0x0000_4000_dead_b000 as *const u64),
+            "ud" => asm!("ud2", options(nomem, nostack)),
+            // A non-canonical address.
+            "gp" => _ = core::ptr::read_volatile(0x8000_0000_0000_0000 as *const u64),
+            _ => println!("rustkernel: unknown rk.fault={kind}"),
+        }
+    }
 }
 
 /// Stop the machine. With QEMU's `isa-debug-exit` device QEMU exits; otherwise spin.
