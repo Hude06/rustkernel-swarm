@@ -7,6 +7,7 @@
 #![no_std]
 #![no_main]
 
+mod arch;
 mod boot;
 mod serial;
 mod syscall;
@@ -34,8 +35,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         None => println!("rustkernel: no PVH start_info"),
     }
     println!("rustkernel: {} syscalls known, 0 implemented", syscall::table::COUNT);
-    println!("rustkernel: no init support yet, halting");
-    halt()
+    arch::install();
+    println!("rustkernel: arch installed, dropping to ring 3 to prove the TSS");
+    arch::selftest()
 }
 
 /// Stop the machine. With QEMU's `isa-debug-exit` device QEMU exits; otherwise spin.
