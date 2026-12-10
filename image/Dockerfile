@@ -4,18 +4,20 @@
 #   - an x86-64 C cross/native compiler (builds the protected test programs in ref/)
 #   - the reference: Debian's Linux 6.12 kernel and busybox-static, both amd64
 # Builds for linux/amd64 and linux/arm64 hosts; the guest is always x86-64.
-FROM debian:trixie-slim
+# BASE: pass an arch-specific digest to build for that arch with the classic builder.
+ARG BASE=debian:trixie-slim
+FROM ${BASE}
 
-ARG TARGETARCH
 ARG RUST_VERSION=1.85.0
 ENV DEBIAN_FRONTEND=noninteractive \
     RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo \
     PATH=/opt/cargo/bin:$PATH \
     RK_REF=/opt/ref
 
-RUN dpkg --add-architecture amd64 && apt-get update && apt-get install -y --no-install-recommends \
+RUN arch=$(dpkg --print-architecture) \
+    && dpkg --add-architecture amd64 && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl python3 qemu-system-x86 \
-        $( [ "$TARGETARCH" = "amd64" ] && echo gcc libc6-dev || echo gcc-x86-64-linux-gnu libc6-dev-amd64-cross ) \
+        $( [ "$arch" = "amd64" ] && echo gcc libc6-dev || echo gcc-x86-64-linux-gnu libc6-dev-amd64-cross ) \
     && mkdir -p /tmp/debs "$RK_REF" && cd /tmp/debs \
     && apt-get download linux-image-amd64:amd64 busybox-static:amd64 \
     && apt-get download $(apt-cache depends linux-image-amd64:amd64 | awk '/Depends: linux-image-[0-9]/{print $2}' | head -1) \
@@ -32,8 +34,16 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile mini
     && rustc --version >> "$RK_REF/VERSIONS"
 
 # One name for the x86-64 C compiler on both host arches.
-RUN if [ "$TARGETARCH" = "amd64" ]; then ln -s "$(command -v gcc)" /usr/local/bin/x86_64-linux-gnu-gcc 2>/dev/null || true; fi \
+RUN if [ "$(dpkg --print-architecture)" = "amd64" ] && ! command -v x86_64-linux-gnu-gcc >/dev/null; then \
+        ln -s "$(command -v gcc)" /usr/local/bin/x86_64-linux-gnu-gcc; fi \
+    && echo 'int main(void){return 0;}' > /tmp/t.c && x86_64-linux-gnu-gcc -static -o /tmp/t /tmp/t.c \
+    && head -c 20 /tmp/t | od -An -tx1 | grep -q '3e 00' && rm /tmp/t /tmp/t.c \
+    && echo "host $(dpkg --print-architecture)" >> "$RK_REF/VERSIONS" \
     && x86_64-linux-gnu-gcc --version | head -1 >> "$RK_REF/VERSIONS" \
     && qemu-system-x86_64 --version | head -1 >> "$RK_REF/VERSIONS"
 
 WORKDIR /work
+
+LABEL org.opencontainers.image.source="https://github.com/Hude06/rustkernel" \
+      org.opencontainers.image.description="rustkernel check image: QEMU, Rust 1.85.0, x86-64 gcc, reference Linux 6.12 + busybox" \
+      org.opencontainers.image.licenses="GPL-2.0-only"
