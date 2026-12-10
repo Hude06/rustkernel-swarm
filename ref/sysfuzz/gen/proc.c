@@ -150,18 +150,19 @@ GEN(clone) {
     u64 code = pr_code(r);
     /* The signal lives in the low bits of the flags; 0 means "no signal on
        exit" (the child is still waitable). CLONE_NEWPID needs privileges.
-       Only shapes the kernel accepts before spawning are varied here; every
-       spawned child is reaped. */
-    u64 which = below(r, 8);
+       CLONE_VM is deliberately not varied: a child sharing this runner's
+       stack and address space races with the parent's own output state.
+       Every spawned child is reaped. */
+    u64 which = below(r, 7);
     u64 fl = which == 0 ? PR_SIGCHLD
-           : which == 1 ? PR_SIGCHLD | PR_CLONE_VM
-           : which == 2 ? PR_SIGCHLD | PR_CLONE_VFORK
-           : which == 3 ? PR_SIGCHLD | PR_CLONE_FS
-           : which == 4 ? PR_SIGCHLD | PR_CLONE_FILES
-           : which == 5 ? 0
-           : which == 6 ? PR_SIGCHLD | PR_CLONE_NEWPID
+           : which == 1 ? PR_SIGCHLD | PR_CLONE_VFORK
+           : which == 2 ? PR_SIGCHLD | PR_CLONE_FS
+           : which == 3 ? PR_SIGCHLD | PR_CLONE_FILES
+           : which == 4 ? 0
+           : which == 5 ? PR_SIGCHLD | PR_CLONE_NEWPID
            : PR_SIGCHLD | PR_CLONE_IO;
     i64 c = sc5(PR_NR_clone, (i64)fl, 0, 0, 0, 0);
+    if (c == 0) pr_child_exit(code);          /* child: exit, never prints */
     puts_("clone("); putx(fl); puts_(") = ");
     if (c < 0 && c > -4096) { putret(c); putc_('\n'); return; }
     putu(c > 0); putc_('\n');
@@ -181,14 +182,14 @@ GEN(clone3) {
     /* exit_signal carries the signal for clone3; flags stay clean. A size
        larger than the kernel's struct is tolerated; size 0 and an invalid
        signal are EINVAL. */
-    u64 which = below(r, 5);
+    u64 which = below(r, 4);
     if (which == 0) { ca.exit_signal = PR_SIGCHLD; }
     else if (which == 1) { ca.exit_signal = 0; }                 /* no signal */
     else if (which == 2) { ca.exit_signal = PR_SIGCHLD; ca.flags = PR_CLONE_IO; }
-    else if (which == 3) { ca.exit_signal = PR_SIGCHLD; ca.flags = PR_CLONE_VM; }
     else { ca.exit_signal = PR_SIGCHLD; }
     i64 size = (which == 2) ? (i64)(sizeof ca + 16) : (i64)sizeof ca;
     i64 c = sc2(PR_NR_clone3, (i64)&ca, size);
+    if (c == 0) pr_child_exit(code);          /* child: exit, never prints */
     puts_("clone3(signal="); putu(ca.exit_signal); puts_(" flags="); putx(ca.flags); puts_(") = ");
     if (c < 0 && c > -4096) { putret(c); putc_('\n'); return; }
     putu(c > 0); putc_('\n');
