@@ -218,31 +218,40 @@ fn insert(root: &mut Node, name: &str, mode: u32, uid: u32, gid: u32, mtime: u64
 const MAX_SYMLINKS: usize = 40;
 
 /// Walk `path` from the root, resolving `.`, `..` and symlinks. Returns the
-/// node, or `None` when the path does not exist, a component is not a
-/// directory, or a symlink loop / over-long chain was hit. The empty path
-/// (or `/`) is the root.
+/// node, or `None` when the path does not exist, a component that is not the
+/// last one is not a directory (ENOTDIR), or a symlink loop / over-long chain
+/// was hit. The empty path (or `/`) is the root.
 pub fn lookup<'a>(root: &'a Node, path: &'a str) -> Option<&'a Node> {
     // The directory chain we are in, bottom = root; the last entry is "where
-    // we are", so `..` pops it.
+    // we are", so `..` pops it -- but only when what is on top is a directory.
     let mut stack: Vec<&'a Node> = vec![root];
     // Components still to resolve; a symlink's target is spliced in front.
     let mut work: Vec<&'a str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    // A trailing slash makes the final component a directory requirement
+    // (`/file/` is ENOTDIR on Linux), even through a symlink.
+    let mut need_dir = path.ends_with('/');
     let mut symlinks = 0;
 
     while let Some(comp) = work.first().copied() {
         work.remove(0);
         if comp == ".." {
-            if stack.len() > 1 {
-                stack.pop();
+            // `..` steps up a directory: the component we are leaving must be
+            // one, exactly as the kernel's walk requires (ENOTDIR otherwise).
+            if stack.len() <= 1 || !matches!(stack[stack.len() - 1], Node::Dir { .. }) {
+                return None;
             }
+            stack.pop();
             continue;
         }
         let children = match stack.last()? {
             Node::Dir { children, .. } => children,
             _ => return None,
         };
-        let next = children.get(comp)?;
-        if let Node::Symlink { target, .. } = next {
+        let node: &'a Node = match children.get(comp) {
+            Some(n) => n,
+            None => return None,
+        };
+        if let Node::Symlink { target, .. } = node {
             symlinks += 1;
             if symlinks > MAX_SYMLINKS {
                 return None;
@@ -253,11 +262,27 @@ pub fn lookup<'a>(root: &'a Node, path: &'a str) -> Option<&'a Node> {
                 stack.push(root);
             }
             let mut parts: Vec<&'a str> = target.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+            let had_tail = !work.is_empty();
             parts.extend_from_slice(&work);
             work = parts;
+            // The trailing-slash requirement applied to the original last
+            // component. The link's own components inherit it only while they
+            // are being resolved in its place; once there is leftover work
+            // beyond the target, the requirement is gone (Linux: a trailing
+            // slash makes the FINAL resolved component the directory one).
+            if had_tail {
+                need_dir = false;
+            }
             continue;
         }
-        stack.push(next);
+        if need_dir && work.is_empty() {
+            // Last component with a trailing slash: it must be a directory.
+            if !matches!(node, Node::Dir { .. }) {
+                return None; // ENOTDIR: `/file/`
+            }
+            return Some(node);
+        }
+        stack.push(node);
     }
     stack.last().copied()
 }
@@ -370,8 +395,13 @@ pub fn selftest(initrd: Option<&[u8]>) -> usize {
         // /fixture/link -> a.txt: resolves to the regular file, not the link
         && lookup(&root.node, "/fixture/link").map(|n| n.kind()) == Some(S_IFREG)
         && read_path(&root.node, "/fixture/link") == read_path(&root.node, "/fixture/a.txt")
-        // through the relative symlink and back out with ..
-        && lookup(&root.node, "/fixture/link/../dir/y").map(|n| n.kind()) == Some(S_IFREG)
+        // ENOTDIR cases, like Linux: `..` cannot step out of a non-directory,
+        // and a trailing slash on a regular file is not a directory either
+        && lookup(&root.node, "/fixture/link/../dir/y").is_none()
+        && lookup(&root.node, "/fixture/a.txt/..").is_none()
+        && lookup(&root.node, "/fixture/a.txt/").is_none()
+        && lookup(&root.node, "/fixture/link/").is_none()
+        && lookup(&root.node, "/fixture/dir/sub/").map(|n| n.kind()) == Some(S_IFDIR)
         && read_path(&root.node, "/nonexistent").is_none()
         && read_path(&root.node, "/fixture/a.txt/nope").is_none();
     check(walk_ok, "path walk (., .., symlinks)", &mut pass);
