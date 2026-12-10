@@ -341,7 +341,8 @@ GEN(name_to_handle_at) {
             puts_("handle_bytes = "); putd(fh.handle_bytes);
             puts_(" handle_type = "); putd(fh.handle_type); putc_('\n');
             i64 nb = fh.handle_bytes; if (nb < 0) nb = 0; if (nb > 24) nb = 24;
-            puts_("f_handle = "); puthex_bytes(fh.f_handle, (size_t)nb); putc_('\n');
+            i64 foff = nb >= 4 ? 4 : 0;
+            puts_("f_handle = "); puthex_bytes(fh.f_handle + foff, (size_t)(nb - foff)); putc_('\n');
             puts_("mount_id = "); putd(mid); putc_('\n');
         }
         if (dfd != AT_FDCWD) show("close", sc1(NR_close, dfd));
