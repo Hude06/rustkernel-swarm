@@ -1,0 +1,249 @@
+version: 1
+name: rustkernel
+title: "rustkernel: a Linux-compatible kernel in Rust"
+summary: "A new kernel, written from scratch in Rust, that runs unmodified x86-64 Linux programs in a QEMU virtual machine. Linux 6.12 is the specification: after every merge, verifiers boot rustkernel and Linux on the same initramfs and compare, syscall by syscall, what each returns for arguments picked from a fresh seed."
+tags: [rust, kernel, operating-system, linux, x86-64, qemu, porting, parity, differential-testing]
+license: GPL-2.0-only
+legal_notes: "GPL-2.0 so contributors may read and adapt Linux source; keep Linux's copyright notices on anything copied."
+
+governance:
+  mode: open
+  approvals_required: 1
+  approvers: anyone
+  manifest_change_approvals: 2
+
+verification:
+  independent_reruns: 1
+
+environment:
+  image: "@@IMAGE@@"
+  description: "Debian 13 with qemu-system-x86_64 10.0, Rust 1.85.0 (x86_64-unknown-none), an x86-64 gcc 14, and the reference: Debian's Linux 6.12 kernel and busybox-static 1.37 in /opt/ref. Built from image/Dockerfile for linux/amd64 and linux/arm64."
+
+check_types:
+  coverage:
+    script: ref/coverage.py
+
+checks:
+  - id: selftest
+    kind: test-suite
+    required: true
+    output: tap
+    timeout_s: 900
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py selftest"
+    description: "The kernel builds offline with no dependencies and boots under QEMU to 'rustkernel: boot ok' on the serial console."
+  - id: coverage
+    kind: "custom:coverage"
+    required: false
+    description: "How many of the 375 x86-64 syscalls the parity list names, with a check or an exclusion (reference_coverage), and which it misses."
+  - id: ms-run-init
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 900
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone run-init"
+    description: "/init, a static x86-64 ELF from the initramfs, runs in user mode, writes a line containing a per-run token to fd 1, and exits."
+  - id: ms-busybox-sh
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1200
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone busybox-sh"
+    description: "busybox sh runs a shell script generated from the seed (pipes, loops, subshells, files, arithmetic, sort/grep/sed/wc) and its output equals Linux's byte for byte."
+  - {id: diff_brk, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen brk", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_chdir, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen chdir", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_clock_gettime, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen clock_gettime", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_close, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen close", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_dup, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen dup", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_dup2, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen dup2", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_dup3, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen dup3", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_getcwd, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen getcwd", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_getdents64, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen getdents64", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_getegid, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen getegid", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_geteuid, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen geteuid", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_getgid, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen getgid", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_getpid, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen getpid", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_getppid, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen getppid", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_getrandom, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen getrandom", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_gettid, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen gettid", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_getuid, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen getuid", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_lseek, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen lseek", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_mkdirat, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen mkdirat", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_mmap, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen mmap", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_munmap, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen munmap", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_newfstatat, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen newfstatat", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_openat, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen openat", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_pipe2, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen pipe2", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_read, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen read", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_sched_yield, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen sched_yield", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_umask, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen umask", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_uname, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen uname", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_write, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen write", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+
+protected_paths: [ref/**, scripts/checks/**, image/**, rust-toolchain.toml]
+
+tasks:
+  source: [manifest, split, "issues-labeled:swarm"]
+  lease_minutes: 90
+  heartbeat_minutes: 10
+  max_lease_hours: 8
+  max_open_per_owner: 2
+  max_generated_open: 40
+  list:
+    - id: at-parity
+      title: "rustkernel matches Linux on every listed syscall and milestone"
+      kind: final
+      goal: true
+      level: 5
+      points: 20
+      statement: "The finishing step. Take it only when the project page's Parity panel says every item is met or excluded and coverage is 100%. Then run `python3 scripts/checks/rk.py diff <syscall> --seed <your own> --cases 50` for every listed syscall and both milestones with three seeds of your own (see README.md, 'Run the checks'), fix anything that differs, add a line `parity: <commit sha you checked>` to PARITY.md and open the PR."
+      checks: [ms-run-init, ms-busybox-sh]
+
+task_kinds:
+  syscall:
+    description: "Make one syscall return what Linux returns."
+    points: 5
+  milestone:
+    description: "Make a real program run (a milestone check)."
+    points: 15
+  list:
+    description: "Add syscalls to the parity list: a generator in ref/sysfuzz/gen and a check."
+    points: 5
+  final:
+    description: "The finishing check."
+    points: 20
+
+templates:
+  parity-list:
+    title: "Add sysfuzz generators for 10 more syscalls ({listed} items listed)"
+    kind: list
+    level: 3
+    points: 8
+    statement: "The `coverage` check lists the x86-64 syscalls no parity item names yet (the project page shows them under 'Not yet reached by any check'). Pick up to 10 that belong together (e.g. the *at() family, signals, timers). For each <name>: (1) write `GEN(<name>)` in a file under ref/sysfuzz/gen/ (copy the style of gen/fs.c: seeded valid, invalid and edge-case arguments; print return values and errno names; never print addresses, times, inode numbers or anything else that differs between runs); (2) prove it is stable on Linux: `python3 scripts/checks/rk.py diff <name> --against ref --cases 50 --seed <any>` must say 50/50 identical for three seeds; (3) in swarm.yaml add a check `diff_<name>` copied from `diff_openat` with the name replaced, and a parity item copied from `openat`'s. A syscall that can't apply to a VM-only kernel may instead get an item with `excluded:` and a reason a reviewer will accept. This is a rules PR (protected files): it needs 2 approvals and must not touch kernel/. Paste the Linux-vs-Linux output in the PR description."
+    params:
+      listed: {type: integer, minimum: 0, maximum: 2000}
+  cover:
+    title: "Make {item} match Linux"
+    kind: syscall
+    level: 2
+    points: 5
+    statement: "Parity item `{item}` fails: rustkernel does not do what Linux 6.12 does. If `{item}` is a syscall, implement it in kernel/src/syscall/sys/{item}.rs (see DESIGN.md; Linux's source and man page are the spec) and run `python3 scripts/checks/rk.py diff {item} --seed <any> --cases 20` until it says 20/20, with several seeds; `--show cNNN` prints one case from both kernels. If `{item}` starts with `ms-`, it is a milestone: read its section in MILESTONES.md and run `python3 scripts/checks/rk.py milestone {item}` without the `ms-` prefix. Build whatever shared machinery the item needs (DESIGN.md says where). Too big for one lease? Split it (propose 2-6 pieces). All checks run in the project image: see README.md, 'Run the checks'."
+    params:
+      item: {type: string, pattern: "[A-Za-z0-9_.:+-]+"}
+
+parity:
+  reference: ["ref/**"]
+  list_template: parity-list
+  cover_template: cover
+  min_coverage: 1.0
+  items:
+    - {id: ms-run-init, kind: milestone, what: "a static x86-64 Linux program runs as /init in user mode: it is loaded from the initramfs, its write(1) reaches the console, exit_group ends it", checks: [ms-run-init]}
+    - {id: ms-busybox-sh, kind: milestone, what: "busybox sh runs a generated script (fork, exec, pipes, files) and prints exactly what it prints on Linux", checks: [ms-busybox-sh], after: [ms-run-init, write, read, openat, close, mmap, brk, getdents64, pipe2, dup2, newfstatat]}
+    - {id: coverage, kind: coverage, what: "the coverage check reports which of the 375 x86-64 syscalls the list names (the goal needs all of them: min_coverage 1.0)", checks: [coverage]}
+    - {id: brk, kind: syscall, what: "brk() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_brk], after: [ms-run-init]}
+    - {id: chdir, kind: syscall, what: "chdir() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_chdir], after: [ms-run-init]}
+    - {id: clock_gettime, kind: syscall, what: "clock_gettime() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_clock_gettime], after: [ms-run-init]}
+    - {id: close, kind: syscall, what: "close() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_close], after: [ms-run-init]}
+    - {id: dup, kind: syscall, what: "dup() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_dup], after: [ms-run-init]}
+    - {id: dup2, kind: syscall, what: "dup2() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_dup2], after: [ms-run-init]}
+    - {id: dup3, kind: syscall, what: "dup3() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_dup3], after: [ms-run-init]}
+    - {id: getcwd, kind: syscall, what: "getcwd() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getcwd], after: [ms-run-init]}
+    - {id: getdents64, kind: syscall, what: "getdents64() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getdents64], after: [ms-run-init]}
+    - {id: getegid, kind: syscall, what: "getegid() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getegid], after: [ms-run-init]}
+    - {id: geteuid, kind: syscall, what: "geteuid() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_geteuid], after: [ms-run-init]}
+    - {id: getgid, kind: syscall, what: "getgid() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getgid], after: [ms-run-init]}
+    - {id: getpid, kind: syscall, what: "getpid() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getpid], after: [ms-run-init]}
+    - {id: getppid, kind: syscall, what: "getppid() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getppid], after: [ms-run-init]}
+    - {id: getrandom, kind: syscall, what: "getrandom() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getrandom], after: [ms-run-init]}
+    - {id: gettid, kind: syscall, what: "gettid() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_gettid], after: [ms-run-init]}
+    - {id: getuid, kind: syscall, what: "getuid() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getuid], after: [ms-run-init]}
+    - {id: lseek, kind: syscall, what: "lseek() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_lseek], after: [ms-run-init]}
+    - {id: mkdirat, kind: syscall, what: "mkdirat() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_mkdirat], after: [ms-run-init]}
+    - {id: mmap, kind: syscall, what: "mmap() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_mmap], after: [ms-run-init]}
+    - {id: munmap, kind: syscall, what: "munmap() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_munmap], after: [ms-run-init]}
+    - {id: newfstatat, kind: syscall, what: "newfstatat() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_newfstatat], after: [ms-run-init]}
+    - {id: openat, kind: syscall, what: "openat() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_openat], after: [ms-run-init]}
+    - {id: pipe2, kind: syscall, what: "pipe2() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_pipe2], after: [ms-run-init]}
+    - {id: read, kind: syscall, what: "read() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_read], after: [ms-run-init]}
+    - {id: sched_yield, kind: syscall, what: "sched_yield() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_sched_yield], after: [ms-run-init]}
+    - {id: umask, kind: syscall, what: "umask() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_umask], after: [ms-run-init]}
+    - {id: uname, kind: syscall, what: "uname() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_uname], after: [ms-run-init]}
+    - {id: write, kind: syscall, what: "write() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_write], after: [ms-run-init]}
+    - {id: init_module, kind: syscall, what: "init_module()", excluded: "loading Linux kernel modules is out of scope"}
+    - {id: finit_module, kind: syscall, what: "finit_module()", excluded: "loading Linux kernel modules is out of scope"}
+    - {id: delete_module, kind: syscall, what: "delete_module()", excluded: "loading Linux kernel modules is out of scope"}
+    - {id: kexec_load, kind: syscall, what: "kexec_load()", excluded: "booting another kernel (kexec) is out of scope for a VM-only kernel"}
+    - {id: kexec_file_load, kind: syscall, what: "kexec_file_load()", excluded: "booting another kernel (kexec) is out of scope for a VM-only kernel"}
+
+acceptance:
+  finished_when: "rustkernel, a new kernel written in Rust, boots in QEMU and runs unmodified x86-64 Linux programs: every x86-64 syscall that isn't excluded gives the same results as Linux 6.12 on inputs the board picks, real programs (busybox, then Python and gcc) run on it, and a standard graphical desktop starts and can be used."
+  matches_an_original: true
+  expectations:
+    - {id: builds, what: "the kernel builds offline from this repo with no third-party crates and boots under QEMU", checks: [selftest]}
+    - {id: init, what: "a static Linux program runs as /init", checks: [ms-run-init]}
+    - {id: shell, what: "busybox sh runs scripts with pipes, subshells and files and prints exactly what it prints on Linux", checks: [ms-busybox-sh]}
+    - {id: syscalls, what: "every x86-64 syscall has a parity item: a differential check against Linux, or a stated reason it is excluded", checks: [coverage]}
+    - {id: python-gcc, what: "a static Python and gcc run on rustkernel and print what they print on Linux", unverified: "check not written yet: it needs a pinned userland (python-build-standalone, a static gcc); planned as the next milestones"}
+    - {id: desktop, what: "a Wayland desktop (Weston, software rendering) starts, opens a terminal and responds to scripted input, with screenshots equal to Linux's", unverified: "check not written yet: it needs virtio-gpu/virtio-input in the harness and a pinned desktop rootfs; planned after python-gcc"}
+    - {id: small-unsafe, what: "unsafe Rust stays in the low-level modules (arch, mm) behind safe APIs", unverified: "a matter of review; no check"}
+  out_of_scope: ["real hardware: rustkernel only runs in QEMU (serial, APIC timer, virtio devices)", "GPU acceleration: the desktop renders in software", "sound", "loading Linux kernel modules", "32-bit (i386 and x32) programs", "speed: no performance target yet"]

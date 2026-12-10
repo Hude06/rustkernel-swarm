@@ -1,0 +1,18 @@
+[package]
+name = "rustkernel"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "A new kernel, in Rust, that runs unmodified x86-64 Linux programs"
+publish = false
+
+# No dependencies: checks build offline.
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = 1
+opt-level = 2
