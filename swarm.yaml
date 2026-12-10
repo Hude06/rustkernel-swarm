@@ -564,6 +564,15 @@ tasks:
       statement: "Make `python3 scripts/checks/rk.py milestone busybox-sh` pass (MILESTONES.md, 'ms-busybox-sh'): fork or clone, execve, wait4, rt_sigaction and rt_sigprocmask, ioctl TCGETS on the console, arch_prctl, set_tid_address, and whatever else Linux shows busybox calling (run it under the reference kernel with strace-style logging in sysfuzz if needed). All checks run in the project image: see README.md, 'Run the checks'. Too big for one lease? Split it (propose 2-6 pieces, the prerequisite first)."
       checks: [ms-busybox-sh]
       blocked_by: [sys-write, sys-read, sys-openat, sys-close, sys-dup, sys-lseek, sys-pipe2, sys-getdents64, sys-newfstatat, sys-mkdirat, sys-chdir-getcwd, sys-umask, sys-brk, sys-mmap, sys-munmap, sys-ids, sys-pids, sys-uname, sys-sched-yield, sys-clock-gettime, sys-getrandom]
+    - id: at-parity
+      title: "rustkernel matches Linux on every listed syscall and milestone"
+      kind: final
+      goal: true
+      blocked_by: [ri-gdt-idt, ri-frames-paging, ri-uaccess, ri-initramfs, ri-elf-loader, ri-syscall-entry, run-init, vfs-fd-table, mm-vma, sys-write, sys-read, sys-openat, sys-close, sys-dup, sys-lseek, sys-pipe2, sys-getdents64, sys-newfstatat, sys-mkdirat, sys-chdir-getcwd, sys-umask, sys-brk, sys-mmap, sys-munmap, sys-ids, sys-pids, sys-uname, sys-sched-yield, sys-clock-gettime, sys-getrandom, list-fs-at, list-fs-legacy, list-fs-meta, list-fd-io, list-file-misc, list-xattr, list-mm, list-mm-advanced, list-signals, list-process, list-futex-threads, list-pidfd-mq, list-ids, list-sched, list-time, list-poll-epoll, list-event-fds, list-sockets, list-sysv-ipc, list-aio-uring, list-mount, list-host-admin, list-security-ns, list-not-in-linux, busybox-sh]
+      level: 5
+      points: 20
+      statement: "The finishing step. Take it only when the project page's Parity panel says every item is met or excluded and coverage is 100%. Then run `python3 scripts/checks/rk.py diff <syscall> --seed <your own> --cases 50` for every listed syscall and both milestones with three seeds of your own (see README.md, 'Run the checks'), fix anything that differs, add a line `parity: <commit sha you checked>` to PARITY.md and open the PR."
+      checks: [ms-run-init, ms-busybox-sh]
 
 task_kinds:
   foundation:
