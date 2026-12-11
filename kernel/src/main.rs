@@ -10,6 +10,7 @@
 extern crate alloc;
 
 mod boot;
+mod fs;
 mod mm;
 mod serial;
 mod syscall;
@@ -38,6 +39,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             println!(
                 "rustkernel: mm self-test {passed}/3 {}",
                 if passed == 3 { "PASSED" } else { "FAILED" }
+            );
+            let fs_passed = fs::selftest(info.initrd);
+            println!(
+                "rustkernel: fs self-test {fs_passed}/6 {}",
+                if fs_passed == 6 { "PASSED" } else { "FAILED" }
             );
         }
         None => println!("rustkernel: no PVH start_info"),

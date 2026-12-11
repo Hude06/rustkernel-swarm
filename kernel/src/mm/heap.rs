@@ -18,7 +18,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
-use crate::mm::frame::{alloc_frame, FRAME_SIZE};
+use crate::mm::frame::{alloc_frame, frames, FRAME_SIZE};
 
 /// Bytes of metadata kept ahead of every block's data.
 const HEADER: usize = 16;
@@ -98,10 +98,26 @@ unsafe impl GlobalAlloc for KernelHeap {
             cur = next;
         }
 
-        // The bump path serves one frame region at a time, so it cannot satisfy
-        // a request larger than a single frame; the free list above may still.
+        // Requests above one frame: the free list above may still serve them,
+        // otherwise claim a physically contiguous run of frames. The run is
+        // scanned and marked in one pass in the frame allocator, so a failed
+        // attempt never leaves stray frames allocated.
         if need > FRAME_SIZE {
-            return core::ptr::null_mut();
+            const MAX_RUN: usize = 64; // 256 KiB per allocation
+            if need > MAX_RUN * FRAME_SIZE {
+                return core::ptr::null_mut();
+            }
+            let count = (need + FRAME_SIZE - 1) / FRAME_SIZE;
+            let first = match frames().alloc_contig(count) {
+                Some(f) => f.addr(),
+                None => return core::ptr::null_mut(),
+            };
+            // The run's tail (under one frame) is left unused; the next
+            // allocation starts a fresh region.
+            *self.bump.get() = 0;
+            *self.bump_end.get() = 0;
+            wr(first + 8, need | ALLOCATED);
+            return (first + HEADER) as *mut u8;
         }
 
         let bump: *mut usize = self.bump.get();
