@@ -18,7 +18,7 @@ pub const DOUBLE_FAULT: u64 = 8;
 global_asm!(
     r#"
     .section .text
-    .irp n, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31
+    .irp n, 0,1,2,3,4,5,6,7,8,9,15,16,18,19,20,22,23,24,25,26,27,28,31
 isr_stub_\n:
     push 0
     push \n
@@ -26,7 +26,7 @@ isr_stub_\n:
     .endr
 
     /* the CPU pushes an error code for these */
-    .irp n, 8,10,11,12,13,14,17,21,29,30
+    .irp n, 10,11,12,13,14,17,21,29,30
 isr_stub_\n:
     push \n
     jmp isr_common
