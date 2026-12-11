@@ -58,7 +58,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     halt()
 }
 
-/// `rk.fault=pf|ud|gp` on the command line raises that exception on purpose, to show the
+/// `rk.fault=pf|ud|gp|df` on the command line raises that exception on purpose, to show the
 /// exception handlers' report (vector, error code, RIP, CR2). Checks never pass it.
 fn fault_on_request(cmdline: &str) {
     let Some(kind) = cmdline.split(' ').find_map(|w| w.strip_prefix("rk.fault=")) else { return };
@@ -71,6 +71,12 @@ fn fault_on_request(cmdline: &str) {
             "ud" => asm!("ud2", options(nomem, nostack)),
             // A non-canonical address.
             "gp" => _ = core::ptr::read_volatile(0x8000_0000_0000_0000 as *const u64),
+            // A frame pushed onto an unmapped stack faults while being delivered, so the CPU
+            // raises #DF instead; IST 1's stack is mapped, so the handler can report.
+            "df" => {
+                let unmapped = 0x0000_dead_0000_0000u64;
+                asm!("mov rsp, {unmapped}", "ud2", unmapped = in(reg) unmapped, options(nomem, nostack));
+            }
             _ => println!("rustkernel: unknown rk.fault={kind}"),
         }
     }
