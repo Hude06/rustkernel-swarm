@@ -42,8 +42,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             );
             let fs_passed = fs::selftest(info.initrd);
             println!(
-                "rustkernel: fs self-test {fs_passed}/5 {}",
-                if fs_passed == 5 { "PASSED" } else { "FAILED" }
+                "rustkernel: fs self-test {fs_passed}/6 {}",
+                if fs_passed == 6 { "PASSED" } else { "FAILED" }
             );
         }
         None => println!("rustkernel: no PVH start_info"),

@@ -148,28 +148,32 @@ impl FrameAllocator {
     }
 
     /// Hand out `count` physically contiguous free frames, or `None` when no
-    /// such run exists. Scans the bitmap for the first run of `count` free
-    /// bits and marks the whole run used in one pass, so no frame is ever
-    /// allocated-then-released (a take-one-and-retry loop would leak the
-    /// stray frames and, since `alloc_frame` takes the lowest free bit, would
-    /// keep coming back to the same run).
+    /// such run exists. Scans the bitmap for the first run of `count`
+    /// *adjacent* free bits and marks the whole run used in one pass, so no
+    /// frame is ever allocated-then-released (a take-one-and-retry loop would
+    /// leak the stray frames and, since `alloc_frame` takes the lowest free
+    /// bit, would keep coming back to the same run).
     pub fn alloc_contig(&mut self, count: usize) -> Option<PhysFrame> {
-        if count == 0 {
-            return Some(PhysFrame(0));
-        }
-        if count > MAX_FRAMES || self.free < count {
+        // Zero frames is not an allocation: hand back nothing rather than a
+        // frame that was never checked or marked.
+        if count == 0 || count > MAX_FRAMES || self.free < count {
             return None;
         }
         let mut run = 0usize;
         let mut run_start = 0usize;
-        for w in 0..BITS_WORDS {
+        let mut w = self.hint;
+        for _ in 0..BITS_WORDS {
             let mut word = !self.bitmap[w]; // 1 bit = frame free
             while word != 0 {
                 let t = word.trailing_zeros();
                 word &= word - 1;
                 let idx = w * 64 + t as usize;
-                if run == 0 {
+                // A run only counts while its bits are adjacent: a free bit
+                // that does not follow the previous one restarts the run here.
+                // (Used frames in between are skipped over, not stepped into.)
+                if run == 0 || idx != run_start + run {
                     run_start = idx;
+                    run = 0;
                 }
                 run += 1;
                 if run == count {
@@ -177,10 +181,11 @@ impl FrameAllocator {
                     for i in 0..count {
                         self.set(run_start + i, true);
                     }
-                    self.hint = w;
+                    self.hint = run_start / 64;
                     return Some(first);
                 }
             }
+            w = (w + 1) % BITS_WORDS;
         }
         None
     }
