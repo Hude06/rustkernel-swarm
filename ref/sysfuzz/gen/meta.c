@@ -137,16 +137,24 @@ GEN(truncate) {
 }
 
 GEN(ftruncate) {
+    static const char *const WRITABLE[] = {
+        "/fixture/a.txt", "/fixture/b.bin", "/fixture/empty",
+    };
     int n = 2 + (int)below(r, 5);
     for (int i = 0; i < n; i++) {
-        const char *p = manypath(r);
-        i64 fd = sc4(NR_openat, AT_FDCWD, p, O_RDONLY, 0);
+        const char *p = WRITABLE[below(r, 3)];
+        i64 fd = sc4(NR_openat, AT_FDCWD, p, O_RDWR, 0);
         i64 len = (i64)PICK(r, 0, 1, 16, 70, 256, 4096);
         puts_("ftruncate(fd, "); putd(len); puts_(")  [open "); puts_(p); show("", fd);
         i64 ret = sc2(NR_ftruncate, fd, len);
         show("ftruncate", ret);
         if (ret == 0 && fd >= 0) statmeta(p, 0);
         if (fd >= 0) show("close", sc1(NR_close, fd));
+    }
+    i64 dirfd = sc4(NR_openat, AT_FDCWD, "/fixture/dir", O_RDONLY, 0);
+    if (dirfd >= 0) {
+        show("ftruncate(dir, 0)", sc2(NR_ftruncate, dirfd, 0));
+        show("close", sc1(NR_close, dirfd));
     }
     show("ftruncate(77, 0)", sc2(NR_ftruncate, 77, 0));
 }
