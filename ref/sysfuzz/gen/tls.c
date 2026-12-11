@@ -139,7 +139,7 @@ GEN(modify_ldt)
         u64 bc;
         if (func == 0) {
             ptr = bad ? (u64)(size_t)BADPTR : (u64)(size_t)LDTBUF;
-            bc = (u64)PICK(r, 16, 64, 256, 4096, 65536, 100000, 0);
+            bc = (u64)PICK(r, 16, 64, 256, 4096, 65536, 0);
         } else {
             u32 entry = (u32)PICK(r, 0, 1, 2, 3, 0xffffffffu, 8192);
             u32 bits = (u32)PICK(r, UD_EMPTY,
@@ -150,9 +150,12 @@ GEN(modify_ldt)
                    (u32)PICK(r, 0, 0x1000, 0x7fff0000),
                    (u32)PICK(r, 0, 1, 0xfffff), bits);
             ptr = bad ? (u64)(size_t)BADPTR : (u64)(size_t)ud;
+            /* funcs 1/0x11 write a descriptor (16 bytes required; probe wrong
+             * sizes). funcs 2/3/0x12 READ into ptr, which is ud[4] = 16 bytes,
+             * so bc must never exceed 16 or the kernel overflows the stack. */
             bc = (func == 1 || func == 0x11)
-                ? (u64)PICK(r, 16, 16, 16, 8, 32)   /* 16 required; probes wrong sizes */
-                : (u64)PICK(r, 16, 0, 64);
+                ? (u64)PICK(r, 16, 16, 16, 8, 32)
+                : (u64)PICK(r, 16, 0, 16);
         }
         if (!bad && func == 0 && chance(r, 90))
             ptr = (u64)(size_t)0;                   /* EINVAL: ptr is 0 */
