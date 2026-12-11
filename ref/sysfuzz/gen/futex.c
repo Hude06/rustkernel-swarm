@@ -12,13 +12,24 @@
  *    writes WO[]), and every wait uses a non-zero val. A wait on a
  *    non-matching word answers EAGAIN immediately, and every wake /
  *    requeue with no waiters answers at once.
- *  - FUTEX_LOCK_PI and FUTEX_LOCK_PI2 are NOT in the op pool even
- *    though the reference table has them: a PI lock BLOCKS while the
- *    futex is held, and this generator can hold one across two calls
- *    in a single-threaded VM, where nobody would ever unlock it.
- *    Measured the hard way: seeds 7 and 42 hung the run to its QEMU
- *    timeout with them in the pool. TRYLOCK/UNLOCK_PI stay — they
- *    answer at once either way.
+ *  - The WHOLE PI family is out of the op pool: FUTEX_LOCK_PI (6),
+ *    FUTEX_UNLOCK_PI (7), FUTEX_TRYLOCK_PI (8), FUTEX_LOCK_PI2 (13),
+ *    FUTEX_WAIT_REQUEUE_PI (11) and FUTEX_CMP_REQUEUE_PI (12). A PI op
+ *    computes cmd = op & FUTEX_CMD_MASK, which masks off only
+ *    FUTEX_PRIVATE_FLAG and FUTEX_CLOCK_REALTIME, so OR-ing a flag into
+ *    a PI op still delivers the bare PI op; with CLOCK_REALTIME set it
+ *    takes the kernel's priority-inheritance path, which BLOCKS on a
+ *    futex word that is held or has a waiter - and a second PI op in
+ *    the same boot can block on state the first left, even against a
+ *    word this generator never holds. This generator is single-threaded
+ *    and never releases, so any PI op risks hanging the whole VM: the
+ *    console stops mid-case with no @@end and no @@done, the run times
+ *    out, and every later case is lost as @@missing. Measured the hard
+ *    way: two FUTEX_TRYLOCK_PI|CLOCK_REALTIME calls in one boot hung
+ *    the second against a word no case ever held. The PI syscalls are
+ *    still probed with an out-of-range op (99 -> ENOSYS) in the fixed
+ *    tail, which proves the entry point exists without reaching the
+ *    blocking PI path.
  *  - Only return values, op codes, counts and word indices are
  *    printed — never a pointer value, never a time, never a tid.
  *    BSS addresses are not assumed stable across boots, so they are
@@ -108,19 +119,23 @@ GEN(futex)
     int n = 3 + (int)below(r, 6);
     for (int i = 0; i < n; i++) {
         u32 op = (u32)PICK(r, FUTEX_WAIT, FUTEX_WAKE, FUTEX_FD, FUTEX_REQUEUE,
-                           FUTEX_CMP_REQUEUE, FUTEX_WAKE_OP, FUTEX_UNLOCK_PI,
-                           FUTEX_TRYLOCK_PI, FUTEX_WAIT_BITSET,
-                           FUTEX_WAKE_BITSET, FUTEX_WAIT_REQUEUE_PI,
-                           FUTEX_CMP_REQUEUE_PI, 14, 99);
+                           FUTEX_CMP_REQUEUE, FUTEX_WAKE_OP, FUTEX_WAIT_BITSET,
+                           FUTEX_WAKE_BITSET, 14, 99);
         u64 fl = chance(r, 60)
             ? (u64)PICK(r, 0, FUTEX_PRIVATE_FLAG, FUTEX_CLOCK_REALTIME,
                         FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME, 0x10000)
             : 0;
         u32 val = (u32)PICK(r, 0, 1, 2, 0xdeadbeef, 0x5a5a5a5a, (u32)-1);
-        /* The one blocking risk in the whole family: a WAIT whose val
-         * matches a zero word with no timeout. FW is always zero, so
-         * force a non-matching val for the two wait ops. */
-        if ((op == FUTEX_WAIT || op == FUTEX_WAIT_BITSET) && val == 0)
+        /* The one blocking risk in the whole family, measured op by op
+         * against the zeroed FW word on the reference: a wait BLOCKS iff
+         * it matches that zero word and has no timeout. FUTEX_WAIT blocks
+         * when val == 0; FUTEX_WAIT_BITSET blocks for EVERY val3 except 0
+         * (any bitset with bit 0 set matches the zero word), and a past
+         * timeout does not save it either -- the reference still blocks.
+         * So neither wait op may ever match: force a non-zero val for both,
+         * and force val3 = 0 for WAIT_BITSET (the one bitset that returns).
+         * WAKE / REQUEUE / the PI ops never wait, so they are untouched. */
+        if (op == FUTEX_WAIT && val == 0)
             val = 0xdeadbeef;
         int bad = chance(r, 10);
         int mis = !bad && chance(r, 12);
@@ -132,10 +147,14 @@ GEN(futex)
         u64 to = chance(r, 70) ? 0
                                : (chance(r, 80) ? (u64)(size_t)TS
                                                 : (u64)(size_t)BADPTR);
-        u64 val3 = (op == FUTEX_WAKE_OP)
-            ? FOP(PICK(r, 0, 1, 2, 3, 4), PICK(r, 0, 1, 2, 3),
-                  PICK(r, 0, 1, 2, 3, 4, 5), PICK(r, 0, 1, 2))
-            : (u64)PICK(r, 0, FUTEX_BITSET_MATCH_ANY, 1);
+        u64 val3;
+        if (op == FUTEX_WAKE_OP)
+            val3 = FOP(PICK(r, 0, 1, 2, 3, 4), PICK(r, 0, 1, 2, 3),
+                       PICK(r, 0, 1, 2, 3, 4, 5), PICK(r, 0, 1, 2));
+        else if (op == FUTEX_WAIT_BITSET)
+            val3 = 0;   /* the only bitset that returns against a zero word */
+        else
+            val3 = (u64)PICK(r, 0, FUTEX_BITSET_MATCH_ANY, 1);
         puts_("futex("); putw(bad || mis ? "" : "u", uaddr);
         puts_(" op="); putx((u64)op | fl);
         puts_(" val="); putx(val);
