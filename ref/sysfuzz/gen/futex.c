@@ -12,6 +12,13 @@
  *    writes WO[]), and every wait uses a non-zero val. A wait on a
  *    non-matching word answers EAGAIN immediately, and every wake /
  *    requeue with no waiters answers at once.
+ *  - FUTEX_LOCK_PI and FUTEX_LOCK_PI2 are NOT in the op pool even
+ *    though the reference table has them: a PI lock BLOCKS while the
+ *    futex is held, and this generator can hold one across two calls
+ *    in a single-threaded VM, where nobody would ever unlock it.
+ *    Measured the hard way: seeds 7 and 42 hung the run to its QEMU
+ *    timeout with them in the pool. TRYLOCK/UNLOCK_PI stay — they
+ *    answer at once either way.
  *  - Only return values, op codes, counts and word indices are
  *    printed — never a pointer value, never a time, never a tid.
  *    BSS addresses are not assumed stable across boots, so they are
@@ -101,10 +108,10 @@ GEN(futex)
     int n = 3 + (int)below(r, 6);
     for (int i = 0; i < n; i++) {
         u32 op = (u32)PICK(r, FUTEX_WAIT, FUTEX_WAKE, FUTEX_FD, FUTEX_REQUEUE,
-                           FUTEX_CMP_REQUEUE, FUTEX_WAKE_OP, FUTEX_LOCK_PI,
-                           FUTEX_UNLOCK_PI, FUTEX_TRYLOCK_PI, FUTEX_WAIT_BITSET,
+                           FUTEX_CMP_REQUEUE, FUTEX_WAKE_OP, FUTEX_UNLOCK_PI,
+                           FUTEX_TRYLOCK_PI, FUTEX_WAIT_BITSET,
                            FUTEX_WAKE_BITSET, FUTEX_WAIT_REQUEUE_PI,
-                           FUTEX_CMP_REQUEUE_PI, FUTEX_LOCK_PI2, 14, 99);
+                           FUTEX_CMP_REQUEUE_PI, 14, 99);
         u64 fl = chance(r, 60)
             ? (u64)PICK(r, 0, FUTEX_PRIVATE_FLAG, FUTEX_CLOCK_REALTIME,
                         FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME, 0x10000)
