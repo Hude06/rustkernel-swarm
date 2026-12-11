@@ -7,8 +7,11 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod arch;
 mod boot;
+mod mm;
 mod serial;
 mod syscall;
 
@@ -41,6 +44,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 Some(i) => println!("rustkernel: initrd {} bytes", i.len()),
                 None => println!("rustkernel: no initrd"),
             }
+            mm::init(start_info, &info);
+            let passed = mm::selftest();
+            println!(
+                "rustkernel: mm self-test {passed}/3 {}",
+                if passed == 3 { "PASSED" } else { "FAILED" }
+            );
         }
         None => println!("rustkernel: no PVH start_info"),
     }
