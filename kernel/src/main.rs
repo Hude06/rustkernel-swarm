@@ -14,6 +14,7 @@ mod boot;
 mod mm;
 mod serial;
 mod syscall;
+mod uaccess;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -49,6 +50,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             println!(
                 "rustkernel: mm self-test {passed}/3 {}",
                 if passed == 3 { "PASSED" } else { "FAILED" }
+            );
+            let uac = uaccess::selftest();
+            println!(
+                "rustkernel: uaccess self-test {uac}/4 {}",
+                if uac == 4 { "PASSED" } else { "FAILED" }
             );
         }
         None => println!("rustkernel: no PVH start_info"),

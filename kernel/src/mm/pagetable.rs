@@ -239,6 +239,54 @@ impl AddressSpace {
     }
 }
 
+/// The physical base of the PML4 currently loaded in CR3.
+#[inline]
+pub fn current_pml4() -> usize {
+    let cr3: u64;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+    }
+    (cr3 & ADDR_MASK) as usize
+}
+
+/// True when every 4 KiB page of `[va, va + len)` is present in the address
+/// space currently loaded in CR3 *and* reachable from ring 3. This is what
+/// `uaccess` uses to reject bad user pointers before touching them, so the
+/// kernel never faults on one.
+pub fn check_user_range(va: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = va.checked_add(len) else { return false };
+    let pml4 = current_pml4();
+    let mut v = va & !(FRAME_SIZE - 1);
+    while v < end {
+        // SAFETY: walking the live page tables of the current address space.
+        let page_ok = unsafe {
+            let Some(pdpt) = find_table(pml4, pml4_index(v)) else { return false };
+            let Some(pd) = find_table(pdpt, pdpt_index(v)) else { return false };
+            let entry = read(pd, pd_index(v));
+            if entry & PRESENT == 0 {
+                return false;
+            }
+            if entry & PSE != 0 {
+                // A huge page: reachable from ring 3 only if its USER bit is set.
+                entry & USER != 0
+            } else {
+                let pt = (entry & ADDR_MASK) as usize;
+                let leaf = read(pt, pt_index(v));
+                leaf & PRESENT != 0 && leaf & USER != 0
+            }
+        };
+        if !page_ok {
+            return false;
+        }
+        v += FRAME_SIZE;
+    }
+    true
+}
+
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         self.destroy();
