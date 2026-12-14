@@ -73,7 +73,15 @@ syscall_entry:
     pop r12
     pop rbx
     pop rbp
-    add rsp, 48            /* skip the six saved argument regs */
+    /* Restore the six argument registers: the caller's inline asm treats them
+       as live across the `syscall` (they are inputs, not clobbers), so a
+       hoisted argument load must survive the trap. */
+    pop rdi
+    pop rsi
+    pop rdx
+    pop r10
+    pop r8
+    pop r9
     pop r11            /* user RFLAGS */
     pop rcx            /* user RIP    */
     pop rax            /* return value */
