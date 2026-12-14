@@ -1,0 +1,521 @@
+//! The VFS: inodes and dentries over the unpacked initramfs tree, a writable
+//! tmpfs for it (create, unlink, mkdir), a `File` trait, open file descriptions
+//! with offsets and flags, and a per-process fd table. `/dev/console`,
+//! `/dev/null` and `/dev/zero` are device files.
+//!
+//! Inodes are reference-counted and internally mutable (`Rc<RefCell<Inode>>`),
+//! so the tree can be grown after the initramfs is unpacked and several open
+//! file descriptions can share one inode.
+
+use alloc::{
+    collections::BTreeMap,
+    rc::Rc,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::cell::RefCell;
+
+use super::Node;
+use crate::syscall::errno::*;
+
+// File-type bits (S_IFMT), matching fs/mod.rs.
+pub const S_IFSOCK: u32 = 0o140000;
+pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFBLK: u32 = 0o060000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFIFO: u32 = 0o010000;
+
+/// Open flags this VFS understands (the low bits Linux passes to `open`).
+pub const O_RDONLY: u32 = 0o0;
+pub const O_WRONLY: u32 = 0o1;
+pub const O_RDWR: u32 = 0o2;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_NONBLOCK: u32 = 0o4000;
+pub const O_CLOEXEC: u32 = 0o2000000;
+pub const O_DIRECTORY: u32 = 0o200000;
+
+/// A character device the VFS knows how to read and write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CharDev {
+    Console,
+    Null,
+    Zero,
+    /// An unhandled device node from the archive (major, minor).
+    Raw(u32, u32),
+}
+
+/// What an inode is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InodeKind {
+    File,
+    Dir,
+    Chr(CharDev),
+}
+
+/// One inode: its type, mode, owners, contents and (for directories) children.
+pub struct Inode {
+    pub kind: InodeKind,
+    /// Full mode, including the file-type bits.
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// Regular-file contents.
+    pub data: Vec<u8>,
+    /// Directory entries, keyed by name.
+    pub children: BTreeMap<String, InodeRef>,
+}
+
+pub type InodeRef = Rc<RefCell<Inode>>;
+
+fn inode(kind: InodeKind, mode: u32) -> InodeRef {
+    Rc::new(RefCell::new(Inode {
+        kind,
+        mode,
+        uid: 0,
+        gid: 0,
+        data: Vec::new(),
+        children: BTreeMap::new(),
+    }))
+}
+
+/// The three device files pid 1 gets, plus the standard fd 0-2 inodes.
+pub fn console_inode() -> InodeRef {
+    let i = inode(InodeKind::Chr(CharDev::Console), S_IFCHR | 0o600);
+    i
+}
+pub fn null_inode() -> InodeRef {
+    inode(InodeKind::Chr(CharDev::Null), S_IFCHR | 0o666)
+}
+pub fn zero_inode() -> InodeRef {
+    inode(InodeKind::Chr(CharDev::Zero), S_IFCHR | 0o666)
+}
+
+/// Build the VFS tree from an unpacked initramfs node. Symlinks become regular
+/// files holding their target (the VFS does not resolve them yet); device nodes
+/// become character devices.
+pub fn from_node(node: &Node) -> InodeRef {
+    let meta = node.meta();
+    match node {
+        Node::Dir { children, .. } => {
+            let root = inode(InodeKind::Dir, meta.mode);
+            {
+                let mut r = root.borrow_mut();
+                r.uid = meta.uid;
+                r.gid = meta.gid;
+                for (name, child) in children {
+                    r.children.insert(name.clone(), from_node(child));
+                }
+            }
+            root
+        }
+        Node::File { data, .. } => {
+            let i = inode(InodeKind::File, meta.mode);
+            {
+                let mut r = i.borrow_mut();
+                r.uid = meta.uid;
+                r.gid = meta.gid;
+                r.data = data.clone();
+            }
+            i
+        }
+        Node::Symlink { target, .. } => {
+            let i = inode(InodeKind::File, S_IFREG | 0o777);
+            i.borrow_mut().data = target.clone();
+            i
+        }
+        Node::ChrDev { major, minor, .. } => {
+            let dev = match (*major, *minor) {
+                (1, 5) => CharDev::Zero,
+                (1, 3) => CharDev::Null,
+                (5, 1) => CharDev::Console,
+                (a, b) => CharDev::Raw(a, b),
+            };
+            inode(InodeKind::Chr(dev), meta.mode)
+        }
+    }
+}
+
+/// Split a path into its components, ignoring empty and `.` pieces.
+fn components(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect()
+}
+
+/// Resolve `path` to an inode, or `None` if it does not exist.
+pub fn resolve(root: &InodeRef, path: &str) -> Option<InodeRef> {
+    let mut cur = root.clone();
+    for comp in components(path) {
+        let next = cur.borrow().children.get(comp).cloned()?;
+        cur = next;
+    }
+    Some(cur)
+}
+
+/// The parent directory of `path`, or `None` if the path has no parent.
+fn parent_of(root: &InodeRef, path: &str) -> Option<InodeRef> {
+    let comps = components(path);
+    if comps.is_empty() {
+        return Some(root.clone());
+    }
+    let parent_path = {
+        let mut s = String::new();
+        for c in &comps[..comps.len() - 1] {
+            s.push('/');
+            s.push_str(c);
+        }
+        if s.is_empty() {
+            "/".to_string()
+        } else {
+            s
+        }
+    };
+    resolve(root, &parent_path)
+}
+
+/// `mkdir -p`: create every missing directory along `path`.
+pub fn mkdir(root: &InodeRef, path: &str) -> Result<(), isize> {
+    if path.is_empty() || path == "/" {
+        return Ok(());
+    }
+    if resolve(root, path).is_some() {
+        return Err(EEXIST);
+    }
+    // Walk component by component, creating as needed.
+    let mut cur = root.clone();
+    for comp in components(path) {
+        let existing = cur.borrow().children.get(comp).cloned();
+        let next = match existing {
+            Some(c) => c,
+            None => {
+                let d = inode(InodeKind::Dir, S_IFDIR | 0o755);
+                cur.borrow_mut().children.insert(comp.to_string(), d.clone());
+                d
+            }
+        };
+        if !matches!(next.borrow().kind, InodeKind::Dir) {
+            return Err(ENOTDIR);
+        }
+        cur = next;
+    }
+    Ok(())
+}
+
+/// Create a regular file at `path`. Fails if it exists or the parent is missing.
+pub fn create(root: &InodeRef, path: &str, mode: u32) -> Result<InodeRef, isize> {
+    let name = components(path).last().ok_or(ENOENT)?.to_string();
+    let parent = parent_of(root, path).ok_or(ENOENT)?;
+    if !matches!(parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    if parent.borrow().children.contains_key(&name) {
+        return Err(EEXIST);
+    }
+    let f = inode(InodeKind::File, S_IFREG | (mode & 0o7777));
+    parent.borrow_mut().children.insert(name, f.clone());
+    Ok(f)
+}
+
+/// Remove the directory entry `path`. Fails if it is missing or a directory.
+pub fn unlink(root: &InodeRef, path: &str) -> Result<(), isize> {
+    let name = components(path).last().ok_or(ENOENT)?.to_string();
+    let parent = parent_of(root, path).ok_or(ENOENT)?;
+    if !matches!(parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let child = parent.borrow().children.get(&name).cloned().ok_or(ENOENT)?;
+    if matches!(child.borrow().kind, InodeKind::Dir) {
+        return Err(EISDIR);
+    }
+    parent.borrow_mut().children.remove(&name);
+    Ok(())
+}
+/// Where a `seek` starts from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SeekFrom {
+    Start(usize),
+    End(isize),
+    Cur(isize),
+}
+
+/// Reading half of the `File` trait.
+pub trait ReadFile {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, isize>;
+}
+/// Writing half of the `File` trait.
+pub trait WriteFile {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, isize>;
+}
+/// Seeking half of the `File` trait.
+pub trait SeekFile {
+    fn seek(&mut self, pos: SeekFrom) -> Result<usize, isize>;
+}
+
+/// An open file description: an inode plus the offset and flags the process
+/// opened it with. Several fds can share one description (dup), and each has
+/// its own offset.
+pub struct OpenFile {
+    pub inode: InodeRef,
+    pub offset: usize,
+    pub flags: u32,
+}
+
+impl OpenFile {
+    pub fn new(inode: InodeRef, flags: u32) -> Self {
+        OpenFile { inode, offset: 0, flags }
+    }
+
+    fn writable(&self) -> bool {
+        self.flags & 3 != O_RDONLY
+    }
+    fn readable(&self) -> bool {
+        self.flags & 3 != O_WRONLY
+    }
+
+    fn device_read(&mut self, buf: &mut [u8]) -> Result<usize, isize> {
+        match self.inode.borrow().kind {
+            InodeKind::Chr(CharDev::Zero) => {
+                for b in buf.iter_mut() {
+                    *b = 0;
+                }
+                Ok(buf.len())
+            }
+            InodeKind::Chr(CharDev::Null) => Ok(0),
+            InodeKind::Chr(CharDev::Console) => Ok(0), // no input yet
+            InodeKind::Chr(CharDev::Raw(..)) => Err(ENXIO),
+            _ => Err(ENOTDIR),
+        }
+    }
+
+    fn device_write(&mut self, buf: &[u8]) -> Result<usize, isize> {
+        match self.inode.borrow().kind {
+            InodeKind::Chr(CharDev::Console) => {
+                crate::serial::write_bytes(buf);
+                Ok(buf.len())
+            }
+            InodeKind::Chr(CharDev::Null) | InodeKind::Chr(CharDev::Zero) => Ok(buf.len()),
+            InodeKind::Chr(CharDev::Raw(..)) => Err(ENXIO),
+            _ => Err(ENOTDIR),
+        }
+    }
+}
+
+impl ReadFile for OpenFile {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, isize> {
+        if !self.readable() {
+            return Err(EINVAL);
+        }
+        let kind = self.inode.borrow().kind;
+        match kind {
+            InodeKind::Chr(_) => self.device_read(buf),
+            _ => {
+                let data = &self.inode.borrow().data;
+                if self.offset >= data.len() {
+                    return Ok(0);
+                }
+                let n = core::cmp::min(buf.len(), data.len() - self.offset);
+                buf[..n].copy_from_slice(&data[self.offset..self.offset + n]);
+                self.offset += n;
+                Ok(n)
+            }
+        }
+    }
+}
+
+impl WriteFile for OpenFile {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, isize> {
+        if !self.writable() {
+            return Err(EINVAL);
+        }
+        let kind = self.inode.borrow().kind;
+        match kind {
+            InodeKind::Chr(_) => self.device_write(buf),
+            _ => {
+                if self.flags & O_APPEND != 0 {
+                    self.offset = self.inode.borrow().data.len();
+                }
+                let data = &mut self.inode.borrow_mut().data;
+                if self.offset + buf.len() > data.len() {
+                    data.resize(self.offset + buf.len(), 0);
+                }
+                data[self.offset..self.offset + buf.len()].copy_from_slice(buf);
+                self.offset += buf.len();
+                Ok(buf.len())
+            }
+        }
+    }
+}
+
+impl SeekFile for OpenFile {
+    fn seek(&mut self, pos: SeekFrom) -> Result<usize, isize> {
+        let len = self.inode.borrow().data.len();
+        let new = match pos {
+            SeekFrom::Start(n) => n as isize,
+            SeekFrom::End(off) => len as isize + off,
+            SeekFrom::Cur(off) => self.offset as isize + off,
+        };
+        if new < 0 {
+            return Err(EINVAL);
+        }
+        self.offset = new as usize;
+        Ok(self.offset)
+    }
+}
+
+/// A process's file-descriptor table. `insert` hands out the lowest free fd;
+/// `O_CLOEXEC` descriptions are reported by `cloexec_fds` so `execve` can close
+/// them.
+pub struct FdTable {
+    entries: BTreeMap<u32, OpenFile>,
+}
+
+impl FdTable {
+    pub fn new() -> Self {
+        FdTable { entries: BTreeMap::new() }
+    }
+
+    /// The lowest fd not currently in use.
+    pub fn lowest_free(&self) -> u32 {
+        let mut fd = 0;
+        while self.entries.contains_key(&fd) {
+            fd += 1;
+        }
+        fd
+    }
+
+    /// Install `of` and return the fd it got (the lowest free one).
+    pub fn insert(&mut self, of: OpenFile) -> u32 {
+        let fd = self.lowest_free();
+        self.entries.insert(fd, of);
+        fd
+    }
+
+    pub fn get(&self, fd: u32) -> Option<&OpenFile> {
+        self.entries.get(&fd)
+    }
+    pub fn get_mut(&mut self, fd: u32) -> Option<&mut OpenFile> {
+        self.entries.get_mut(&fd)
+    }
+    pub fn close(&mut self, fd: u32) -> Option<OpenFile> {
+        self.entries.remove(&fd)
+    }
+
+    /// Every fd whose description has O_CLOEXEC set, lowest first.
+    pub fn cloexec_fds(&self) -> Vec<u32> {
+        self.entries
+            .iter()
+            .filter(|(_, of)| of.flags & O_CLOEXEC != 0)
+            .map(|(fd, _)| *fd)
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Open `path` for `flags`, creating it if O_CREAT is set. Returns the fd.
+pub fn open(root: &InodeRef, fds: &mut FdTable, path: &str, flags: u32, mode: u32) -> Result<u32, isize> {
+    let mut inode = match resolve(root, path) {
+        Some(i) => i,
+        None => {
+            if flags & O_CREAT == 0 {
+                return Err(ENOENT);
+            }
+            if flags & O_EXCL != 0 && resolve(root, path).is_some() {
+                return Err(EEXIST);
+            }
+            create(root, path, mode)?
+        }
+    };
+    if flags & O_TRUNC != 0 {
+        if matches!(inode.borrow().kind, InodeKind::File) {
+            inode.borrow_mut().data.clear();
+        }
+    }
+    let fd = fds.insert(OpenFile::new(inode, flags & !(O_CREAT | O_EXCL)));
+    Ok(fd)
+}
+
+/// The boot-time proof that the VFS works: create/write/read/seek/unlink/mkdir
+/// over a tmpfs root, the fd table's lowest-free and O_CLOEXEC behaviour, and
+/// the device files. Returns the number of sub-tests that passed (of 8).
+pub fn selftest() -> usize {
+    let mut passed = 0;
+    let root = inode(InodeKind::Dir, S_IFDIR | 0o755);
+
+    // 1. create + write + read back.
+    let f = create(&root, "/a.txt", 0o644).unwrap();
+    {
+        let mut of = OpenFile::new(f.clone(), O_RDWR);
+        assert_eq!(of.write(b"hello vfs").unwrap(), 9);
+        of.seek(SeekFrom::Start(0)).unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(of.read(&mut buf).unwrap(), 9);
+        assert_eq!(&buf[..9], b"hello vfs");
+    }
+    passed += 1;
+
+    // 2. the file really is in the tree with its contents.
+    assert_eq!(resolve(&root, "/a.txt").unwrap().borrow().data, b"hello vfs");
+    passed += 1;
+
+    // 3. mkdir + nested create.
+    mkdir(&root, "/d/e").unwrap();
+    create(&root, "/d/e/f", 0o600).unwrap();
+    assert!(resolve(&root, "/d/e/f").is_some());
+    passed += 1;
+
+    // 4. unlink removes it; a second unlink is ENOENT.
+    unlink(&root, "/a.txt").unwrap();
+    assert!(resolve(&root, "/a.txt").is_none());
+    assert_eq!(unlink(&root, "/a.txt"), Err(ENOENT));
+    passed += 1;
+
+    // 5. fd table hands out the lowest free fd.
+    let mut fds = FdTable::new();
+    let c = console_inode();
+    let n = null_inode();
+    let z = zero_inode();
+    assert_eq!(fds.insert(OpenFile::new(c.clone(), O_RDWR)), 0);
+    assert_eq!(fds.insert(OpenFile::new(n, O_WRONLY)), 1);
+    assert_eq!(fds.insert(OpenFile::new(z, O_RDONLY)), 2);
+    assert_eq!(fds.insert(OpenFile::new(c.clone(), O_RDONLY)), 3);
+    assert!(fds.close(1).is_some());
+    assert_eq!(fds.lowest_free(), 1); // fd 1 was just freed
+    passed += 1;
+
+    // 6. O_CLOEXEC is reported for exactly the fds that set it.
+    let mut fds2 = FdTable::new();
+    fds2.insert(OpenFile::new(c.clone(), O_RDONLY | O_CLOEXEC));
+    fds2.insert(OpenFile::new(c.clone(), O_RDONLY));
+    fds2.insert(OpenFile::new(c, O_RDWR | O_CLOEXEC));
+    assert_eq!(fds2.cloexec_fds(), vec![0, 2]);
+    passed += 1;
+
+    // 7. /dev/null discards, /dev/zero reads zeros.
+    let mut nul = OpenFile::new(null_inode(), O_WRONLY);
+    assert_eq!(nul.write(b"ignored").unwrap(), 7);
+    let mut zer = OpenFile::new(zero_inode(), O_RDONLY);
+    let mut zb = [0xffu8; 4];
+    assert_eq!(zer.read(&mut zb).unwrap(), 4);
+    assert_eq!(zb, [0, 0, 0, 0]);
+    passed += 1;
+
+    // 8. open() through the fd table creates and truncates.
+    let mut fds3 = FdTable::new();
+    let fd = open(&root, &mut fds3, "/b.txt", O_CREAT | O_RDWR | O_TRUNC, 0o644).unwrap();
+    assert_eq!(fd, 0);
+    let of = fds3.get_mut(0).unwrap();
+    assert_eq!(of.write(b"xyz").unwrap(), 3);
+    assert_eq!(resolve(&root, "/b.txt").unwrap().borrow().data, b"xyz");
+    passed += 1;
+
+    passed
+}

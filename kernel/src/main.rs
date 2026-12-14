@@ -66,6 +66,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 "rustkernel: fs self-test {fs_passed}/6 {}",
                 if fs_passed == 6 { "PASSED" } else { "FAILED" }
             );
+            let vfs_passed = fs::vfs::selftest();
+            println!(
+                "rustkernel: vfs self-test {vfs_passed}/8 {}",
+                if vfs_passed == 8 { "PASSED" } else { "FAILED" }
+            );
             if let Ok(Some(r)) = fs::unpack(info.initrd) {
                 let exec_passed = exec::selftest(&r.node);
                 println!(

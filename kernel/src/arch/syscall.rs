@@ -14,7 +14,7 @@
 
 use core::arch::{asm, global_asm};
 
-use super::gdt::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
+use super::gdt::{KERNEL_CS, USER_CS, USER_DS};
 
 /// IA32_EFER: enable the syscall/sysret extensions (bit 0) and long mode (bit 11).
 const IA32_EFER: u32 = 0xc000_0080;
