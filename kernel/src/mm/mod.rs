@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod frame;
 mod heap;
 pub mod pagetable;
+pub mod vma;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -106,6 +107,9 @@ pub fn selftest() -> usize {
         pass += 1;
     }
     crate::println!("rustkernel: mm: user address space map/read/unmap/isolate {}", if aspace_ok { "ok" } else { "FAIL" });
+
+    // --- VMAs and demand paging (prints its own line) -------------------
+    vma::selftest();
 
     pass
 }
