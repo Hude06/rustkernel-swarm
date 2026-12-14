@@ -38,6 +38,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         t.breakpoints,
         if t.ok() { "ok" } else { "FAILED" }
     );
+    // The initramfs root, kept for running /init after the self-tests.
+    let mut init_root: Option<fs::Root> = None;
     match unsafe { boot::parse(start_info) } {
         Some(info) => {
             println!("rustkernel: cmdline \"{}\"", info.cmdline);
@@ -64,20 +66,47 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 "rustkernel: fs self-test {fs_passed}/6 {}",
                 if fs_passed == 6 { "PASSED" } else { "FAILED" }
             );
-            if let Ok(Some(root)) = fs::unpack(info.initrd) {
-                let exec_passed = exec::selftest(&root.node);
+            if let Ok(Some(r)) = fs::unpack(info.initrd) {
+                let exec_passed = exec::selftest(&r.node);
                 println!(
                     "rustkernel: exec self-test {exec_passed}/3 {}",
                     if exec_passed == 3 { "PASSED" } else { "FAILED" }
                 );
+                init_root = Some(r);
             }
         }
         None => println!("rustkernel: no PVH start_info"),
     }
     println!("rustkernel: {} syscalls known, write/exit_group live", syscall::table::COUNT);
+    // Run /init from the initramfs as pid 1. It never returns; the fallback
+    // syscall self-test runs only when there is no /init to exec.
+    if let Some(root) = init_root {
+        if let Some(data) = fs::read_path(&root.node, "/init") {
+            run_init(data);
+        }
+    }
     // The syscall entry self-test drops to ring 3 and never returns.
     arch::syscall::selftest();
     halt()
+}
+
+/// Load `/init`'s bytes into a fresh user address space and jump to its entry.
+fn run_init(data: &[u8]) -> ! {
+    let mut aspace = match mm::pagetable::AddressSpace::new_user() {
+        Ok(a) => a,
+        Err(_) => halt(),
+    };
+    let loaded = match exec::load(&mut aspace, data, "/init") {
+        Ok(l) => l,
+        Err(e) => {
+            println!("rustkernel: exec /init failed: {e:?}");
+            halt()
+        }
+    };
+    aspace.activate();
+    println!("rustkernel: running /init at {:x} rsp {:x}", loaded.entry, loaded.rsp);
+    // SAFETY: entry and rsp come from exec::load into the activated space.
+    unsafe { arch::syscall::enter_user(loaded.entry, loaded.rsp) }
 }
 
 /// `rk.fault=pf|ud|gp|df` on the command line raises that exception on purpose, to show the
