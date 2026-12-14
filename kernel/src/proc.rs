@@ -23,13 +23,15 @@ pub struct Proc {
     pub brk_start: usize,
     /// The current program break (Linux's `mm->brk`), page-aligned.
     pub brk_cur: usize,
+    /// The file mode creation mask (Linux's `mm->umask`), low 9 bits.
+    pub umask: usize,
 }
 
 static mut PROC: Option<&'static mut Proc> = None;
 
 /// Install the running process. `brk` is the initial break (page-aligned).
 pub fn init(aspace: AddressSpace, brk: usize) {
-    let p = Box::leak(Box::new(Proc { aspace, brk_start: brk, brk_cur: brk }));
+    let p = Box::leak(Box::new(Proc { aspace, brk_start: brk, brk_cur: brk, umask: 0o022 }));
     // SAFETY: single-threaded; installed once by `run_init` before user mode.
     unsafe { PROC = Some(p) };
 }
