@@ -1,8 +1,9 @@
 //! getgid(2), x86-64 syscall 104. Linux: https://man7.org/linux/man-pages/man2/getgid.2.html
-//! Stub: returns -ENOSYS. Its parity item is `getgid` (ref/sysfuzz/gen/getgid.c, if listed).
+//!
+//! `/init` runs as root, so the real gid is 0.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
 pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+    0
 }
