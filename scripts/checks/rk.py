@@ -154,6 +154,7 @@ def fixture():
         ("fixture/dir/y", S_IFREG | 0o755, b"#!/bin/sh\necho y\n", None),
         ("fixture/dir/sub", S_IFDIR | 0o700, None, None),
         ("scratch", S_IFDIR | 0o777, None, None),
+        ("root", S_IFDIR | 0o700, None, None),
         ("tmp", S_IFDIR | 0o1777, None, None),
     ]
 

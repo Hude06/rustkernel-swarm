@@ -224,25 +224,21 @@ fn cr2() -> u64 {
 }
 
 extern "C" fn exception(f: &mut Frame) {
-    let cr2 = cr2();
     if f.vector == BREAKPOINT && EXPECT_BREAKPOINT.load(Ordering::SeqCst) {
         BREAKPOINTS.fetch_add(1, Ordering::SeqCst);
         return; // RIP already points past the int3
     }
-    crate::println!(
-        "rustkernel: exception {} ({}) error {:#x} rip {:#x} cr2 {:#x}",
-        f.vector,
-        name(f.vector),
-        f.error,
-        f.rip,
-        cr2
-    );
-    crate::println!(
-        "rustkernel:   cs {:#x} rflags {:#x} rsp {:#x} ss {:#x}",
-        f.cs,
-        f.rflags,
-        f.rsp,
-        f.ss
-    );
-    crate::halt()
+    // Compact raw report: vec rip cs ss rsp cr2.
+    crate::serial::write_bytes(b"EXC ");
+    let mut vals = [f.vector, f.rip, f.cs, f.ss, f.rsp, cr2()];
+    for (i, v) in vals.iter().enumerate() {
+        if i > 0 {
+            crate::serial::write_byte(b' ');
+        }
+        for shift in (0..64).rev().step_by(4) {
+            crate::serial::write_byte(b'0' + ((*v >> shift) & 0xf) as u8);
+        }
+    }
+    crate::serial::write_byte(b'\n');
+    crate::halt();
 }

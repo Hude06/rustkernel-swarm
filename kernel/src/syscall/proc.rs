@@ -1,0 +1,120 @@
+//! The single process rustkernel runs today: its VFS root (the unpacked
+//! initramfs), its fd table (fds 0-2 on /dev/console) and its cwd. Syscalls
+//! in `syscall::sys` reach it through `with`.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::fs::vfs::{self, FdTable, InodeRef, O_RDONLY, O_RDWR};
+use crate::syscall::errno::*;
+
+use super::Args;
+
+/// AT_FDCWD, the "relative to cwd" dirfd.
+pub const AT_FDCWD: i64 = -100;
+
+pub struct Proc {
+    pub root: InodeRef,
+    pub fds: FdTable,
+    /// Always absolute, never ends in '/' (except the root itself).
+    pub cwd: String,
+}
+
+static mut PROC: Option<Proc> = None;
+
+/// Build the process: the VFS tree from the initramfs, fds 0-2 on the
+/// console, cwd "/".
+pub fn init(root_node: &crate::fs::Node) {
+    let root = vfs::from_node(root_node);
+    // The initramfs root shows up as 0777 on Linux.
+    root.borrow_mut().mode = vfs::S_IFDIR | 0o1777;
+    let mut fds = FdTable::new();
+    let console = vfs::resolve(&root, "/dev/console").unwrap_or_else(vfs::console_inode);
+    for _ in 0..3 {
+        fds.insert(vfs::OpenFile::new(console.clone(), O_RDWR));
+    }
+    unsafe {
+        PROC = Some(Proc { root, fds, cwd: "/".to_string() });
+    }
+}
+
+/// Run `f` with the process state, or -ENOSYS before `init`.
+pub fn with<T>(f: impl FnOnce(&mut Proc) -> T) -> T {
+    unsafe {
+        match PROC.as_mut() {
+            Some(p) => f(p),
+            None => panic!("proc::with before proc::init"),
+        }
+    }
+}
+
+/// The resolved inode for `fd` as a directory fd for `openat`-style calls:
+/// AT_FDCWD means the cwd, anything else must be an open directory.
+pub fn dir_inode(p: &Proc, dirfd: i64, path: &str) -> Result<InodeRef, isize> {
+    let base = if dirfd == AT_FDCWD {
+        vfs::resolve(&p.root, &p.cwd).ok_or(ENOENT)?
+    } else {
+        let of = p.fds.get(dirfd as u32).ok_or(EBADF)?;
+        of.inode.clone()
+    };
+    if path.is_empty() {
+        return Ok(base);
+    }
+    let full = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        let mut s = p.cwd.clone();
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        s.push_str(path);
+        s
+    };
+    vfs::resolve(&p.root, &full).ok_or(ENOENT)
+}
+
+/// Copy a NUL-terminated string out of user memory.
+pub fn user_path(ptr: usize) -> Result<String, isize> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    loop {
+        let mut b = [0u8; 1];
+        let r = crate::uaccess::copy_from_user(b.as_mut_ptr(), ptr + i, 1);
+        if r != 0 {
+            return Err(r);
+        }
+        if b[0] == 0 {
+            return Ok(String::from_utf8_lossy(&v).into_owned());
+        }
+        v.push(b[0]);
+        i += 1;
+        if i > 4096 {
+            return Err(ENAMETOOLONG);
+        }
+    }
+}
+
+/// The fd table entry for `fd`, or -EBADF.
+pub fn fd_of(p: &Proc, fd: i64) -> Result<u32, isize> {
+    if fd < 0 {
+        return Err(EBADF);
+    }
+    let u = fd as u32;
+    if p.fds.get(u).is_none() {
+        return Err(EBADF);
+    }
+    Ok(u)
+}
+
+/// A snapshot of the args, for callers that want them named.
+#[allow(dead_code)]
+pub fn arg(i: usize, args: &Args) -> usize {
+    match i {
+        0 => args.a0,
+        1 => args.a1,
+        2 => args.a2,
+        3 => args.a3,
+        4 => args.a4,
+        _ => args.a5,
+    }
+}

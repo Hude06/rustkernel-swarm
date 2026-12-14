@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 pub mod errno;
+pub mod proc;
 pub mod sys;
 pub mod table;
 

@@ -39,6 +39,7 @@ pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_DIRECTORY: u32 = 0o200000;
+pub const O_NOFOLLOW: u32 = 0o400000;
 
 /// A character device the VFS knows how to read and write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,6 +57,8 @@ pub enum InodeKind {
     File,
     Dir,
     Chr(CharDev),
+    /// A symbolic link; `data` holds the target.
+    Link,
 }
 
 /// One inode: its type, mode, owners, contents and (for directories) children.
@@ -73,7 +76,7 @@ pub struct Inode {
 
 pub type InodeRef = Rc<RefCell<Inode>>;
 
-fn inode(kind: InodeKind, mode: u32) -> InodeRef {
+pub fn inode(kind: InodeKind, mode: u32) -> InodeRef {
     Rc::new(RefCell::new(Inode {
         kind,
         mode,
@@ -125,7 +128,7 @@ pub fn from_node(node: &Node) -> InodeRef {
             i
         }
         Node::Symlink { target, .. } => {
-            let i = inode(InodeKind::File, S_IFREG | 0o777);
+            let i = inode(InodeKind::Link, S_IFLNK | 0o777);
             i.borrow_mut().data = target.clone();
             i
         }
@@ -148,18 +151,104 @@ fn components(path: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Resolve `path` to an inode, or `None` if it does not exist.
-pub fn resolve(root: &InodeRef, path: &str) -> Option<InodeRef> {
-    let mut cur = root.clone();
-    for comp in components(path) {
-        let next = cur.borrow().children.get(comp).cloned()?;
-        cur = next;
+/// Lexically normalise a path: collapse `//`, drop `.` and resolve `..`
+/// (never above the root). Keeps a leading '/' if the path was absolute.
+fn normalize(path: &str) -> String {
+    let abs = path.starts_with('/');
+    let mut comps: Vec<&str> = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                comps.pop();
+            }
+            x => comps.push(x),
+        }
     }
-    Some(cur)
+    let mut s = String::new();
+    if abs {
+        s.push('/');
+    }
+    for (i, c) in comps.iter().enumerate() {
+        if i > 0 {
+            s.push('/');
+        }
+        s.push_str(c);
+    }
+    if s.is_empty() {
+        if abs { "/".to_string() } else { String::new() }
+    } else {
+        s
+    }
+}
+
+/// Resolve `path` to an inode, or `None` if it does not exist. Symlinks are
+/// followed (up to 40 of them, then ELOOP-style `None`). With `nofollow`, the
+/// final component is not followed (a symlink there resolves to the link).
+pub fn resolve(root: &InodeRef, path: &str) -> Option<InodeRef> {
+    resolve_impl(root, path, false).ok()
+}
+
+/// Like `resolve`, but propagates ENOTDIR/ELOOP instead of collapsing to None.
+pub fn resolve_e(root: &InodeRef, path: &str) -> Result<InodeRef, isize> {
+    resolve_impl(root, path, false)
+}
+
+fn resolve_impl(root: &InodeRef, path: &str, nofollow: bool) -> Result<InodeRef, isize> {
+    let mut cur = root.clone();
+    let mut path = normalize(path);
+    let mut links = 0;
+    'outer: loop {
+        let comps = components(&path);
+        for (i, comp) in comps.iter().enumerate() {
+            let last = i + 1 == comps.len();
+            let next = match cur.borrow().children.get(*comp).cloned() {
+                Some(n) => n,
+                None => {
+                    // Walking through a non-directory is ENOTDIR.
+                    if !matches!(cur.borrow().kind, InodeKind::Dir) {
+                        return Err(ENOTDIR);
+                    }
+                    return Err(ENOENT);
+                }
+            };
+            cur = next;
+            if matches!(cur.borrow().kind, InodeKind::Link) && !(nofollow && last) {
+                if links >= 40 {
+                    return Err(ELOOP);
+                }
+                links += 1;
+                let target =
+                    String::from_utf8_lossy(&cur.borrow_mut().data).into_owned();
+                if target.starts_with('/') {
+                    path = target;
+                } else {
+                    // Relative to the directory holding the link.
+                    let mut s = String::new();
+                    for c in &comps[..comps.len() - 1] {
+                        s.push('/');
+                        s.push_str(c);
+                    }
+                    s.push('/');
+                    s.push_str(&target);
+                    path = normalize(&s);
+                }
+                cur = root.clone();
+                continue 'outer;
+            }
+        }
+        return Ok(cur);
+    }
+}
+
+/// Resolve like `resolve`, but fail with ELOOP if the final component is a
+/// symlink and `nofollow` is set.
+pub fn resolve_noFollow(root: &InodeRef, path: &str, nofollow: bool) -> Result<InodeRef, isize> {
+    resolve_impl(root, path, nofollow)
 }
 
 /// The parent directory of `path`, or `None` if the path has no parent.
-fn parent_of(root: &InodeRef, path: &str) -> Option<InodeRef> {
+pub fn parent_of(root: &InodeRef, path: &str) -> Option<InodeRef> {
     let comps = components(path);
     if comps.is_empty() {
         return Some(root.clone());
@@ -264,11 +353,42 @@ pub struct OpenFile {
     pub inode: InodeRef,
     pub offset: usize,
     pub flags: u32,
+    /// Byte position into the directory listing for getdents64.
+    pub dir_off: usize,
+    /// Set for the two ends of a pipe.
+    pub pipe: Option<Rc<RefCell<Pipe>>>,
+}
+
+/// One end of a pipe: the byte buffer plus how many fds still read it.
+pub struct Pipe {
+    pub buf: Vec<u8>,
+    pub readers: usize,
 }
 
 impl OpenFile {
+    /// A copy sharing this description's inode and pipe (a dup).
+    pub fn clone_of(&self) -> OpenFile {
+        OpenFile {
+            inode: self.inode.clone(),
+            offset: self.offset,
+            flags: self.flags,
+            dir_off: self.dir_off,
+            pipe: self.pipe.clone(),
+        }
+    }
+
     pub fn new(inode: InodeRef, flags: u32) -> Self {
-        OpenFile { inode, offset: 0, flags }
+        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None }
+    }
+
+    /// The read end of a fresh pipe.
+    pub fn pipe_read(pipe: Rc<RefCell<Pipe>>, flags: u32) -> Self {
+        OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & O_NONBLOCK), dir_off: 0, pipe: Some(pipe) }
+    }
+
+    /// The write end of a fresh pipe.
+    pub fn pipe_write(pipe: Rc<RefCell<Pipe>>, flags: u32) -> Self {
+        OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & O_NONBLOCK), dir_off: 0, pipe: Some(pipe) }
     }
 
     fn writable(&self) -> bool {
@@ -309,9 +429,25 @@ impl OpenFile {
 impl ReadFile for OpenFile {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, isize> {
         if !self.readable() {
-            return Err(EINVAL);
+            return Err(EBADF);
+        }
+        if let Some(p) = &self.pipe {
+            let mut pr = p.borrow_mut();
+            if pr.buf.is_empty() {
+                if pr.readers == 0 {
+                    return Ok(0); // write end closed: EOF
+                }
+                return if self.flags & O_NONBLOCK != 0 { Err(EAGAIN) } else { Ok(0) };
+            }
+            let n = core::cmp::min(buf.len(), pr.buf.len());
+            buf[..n].copy_from_slice(&pr.buf[..n]);
+            pr.buf.drain(..n);
+            return Ok(n);
         }
         let kind = self.inode.borrow().kind;
+        if matches!(kind, InodeKind::Dir) {
+            return Err(EISDIR);
+        }
         match kind {
             InodeKind::Chr(_) => self.device_read(buf),
             _ => {
@@ -331,7 +467,15 @@ impl ReadFile for OpenFile {
 impl WriteFile for OpenFile {
     fn write(&mut self, buf: &[u8]) -> Result<usize, isize> {
         if !self.writable() {
-            return Err(EINVAL);
+            return Err(EBADF);
+        }
+        if let Some(p) = &self.pipe {
+            let mut pr = p.borrow_mut();
+            if pr.readers == 0 {
+                return Err(EPIPE);
+            }
+            pr.buf.extend_from_slice(buf);
+            return Ok(buf.len());
         }
         let kind = self.inode.borrow().kind;
         match kind {
@@ -354,6 +498,9 @@ impl WriteFile for OpenFile {
 
 impl SeekFile for OpenFile {
     fn seek(&mut self, pos: SeekFrom) -> Result<usize, isize> {
+        if self.pipe.is_some() {
+            return Err(ESPIPE);
+        }
         let len = self.inode.borrow().data.len();
         let new = match pos {
             SeekFrom::Start(n) => n as isize,
@@ -394,6 +541,11 @@ impl FdTable {
         let fd = self.lowest_free();
         self.entries.insert(fd, of);
         fd
+    }
+
+    /// Install `of` at exactly `fd` (dup2/dup3).
+    pub fn insert_at(&mut self, fd: u32, of: OpenFile) {
+        self.entries.insert(fd, of);
     }
 
     pub fn get(&self, fd: u32) -> Option<&OpenFile> {
@@ -438,6 +590,9 @@ pub fn open(root: &InodeRef, fds: &mut FdTable, path: &str, flags: u32, mode: u3
         if matches!(inode.borrow().kind, InodeKind::File) {
             inode.borrow_mut().data.clear();
         }
+    }
+    if flags & O_DIRECTORY != 0 && !matches!(inode.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
     }
     let fd = fds.insert(OpenFile::new(inode, flags & !(O_CREAT | O_EXCL)));
     Ok(fd)

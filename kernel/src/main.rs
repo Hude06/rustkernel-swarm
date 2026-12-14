@@ -83,6 +83,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         }
         None => println!("rustkernel: no PVH start_info"),
     }
+    // The process state (VFS root, fd table, cwd) for the syscalls.
+    if let Some(r) = init_root.as_ref() {
+        syscall::proc::init(&r.node);
+    }
     println!("rustkernel: {} syscalls known, write/exit_group live", syscall::table::COUNT);
     // Run /init from the initramfs as pid 1. It never returns; the fallback
     // syscall self-test runs only when there is no /init to exec.
