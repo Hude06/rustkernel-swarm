@@ -233,7 +233,6 @@ pub fn selftest(root: &crate::fs::Node) -> usize {
         println!("rustkernel: exec: no /init to load");
         return pass;
     };
-    let data = data.to_vec();
     let mut aspace = match AddressSpace::new_user() {
         Ok(a) => a,
         Err(_) => {
@@ -241,7 +240,7 @@ pub fn selftest(root: &crate::fs::Node) -> usize {
             return pass;
         }
     };
-    let loaded = match load(&mut aspace, &data, "/init") {
+    let loaded = match load(&mut aspace, data, "/init") {
         Ok(l) => l,
         Err(e) => {
             println!("rustkernel: exec: load failed: {e:?}");

@@ -14,6 +14,7 @@ mod boot;
 mod exec;
 mod fs;
 mod mm;
+mod proc;
 mod serial;
 mod syscall;
 mod uaccess;
@@ -109,6 +110,7 @@ fn run_init(data: &[u8]) -> ! {
         }
     };
     aspace.activate();
+    proc::init(aspace, proc::BRK_START);
     println!("rustkernel: running /init at {:x} rsp {:x}", loaded.entry, loaded.rsp);
     // SAFETY: entry and rsp come from exec::load into the activated space.
     unsafe { arch::syscall::enter_user(loaded.entry, loaded.rsp) }

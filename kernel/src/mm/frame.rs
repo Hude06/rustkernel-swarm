@@ -251,6 +251,9 @@ pub fn reserved_regions(info: &BootInfo, start_info_paddr: u64, out: &mut [Regio
     let ks = core::ptr::addr_of!(__kernel_start) as usize;
     let ke = core::ptr::addr_of!(__kernel_end) as usize;
     push(Region(ks, ke));
+    // Guard band just past the image: the loader and the frame allocator have
+    // burned in frames right at the boundary before, so keep a margin.
+    push(Region(ke, ke + 0x10000));
 
     // The PVH start_info itself.
     push(Region(
