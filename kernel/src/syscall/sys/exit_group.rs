@@ -1,8 +1,11 @@
 //! exit_group(2), x86-64 syscall 231. Linux: https://man7.org/linux/man-pages/man2/exit_group.2.html
-//! Stub: returns -ENOSYS. Its parity item is `exit_group` (ref/sysfuzz/gen/exit_group.c, if listed).
+//!
+//! With a single task, ending the group ends the machine: stop the VM through
+//! the isa-debug-exit device (as `crate::halt` does). Process tables and
+//! reaping come with the task module.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
 pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+    crate::halt()
 }

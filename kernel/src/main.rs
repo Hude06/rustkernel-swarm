@@ -29,6 +29,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::init();
     println!("{BANNER}");
     arch::init();
+    arch::syscall::init();
     let t = arch::self_test();
     println!(
         "rustkernel: arch: GDT, TSS (tr {:#x}) and IDT loaded, cs {:#x}, int3 round trip {}: {}",
@@ -73,8 +74,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         }
         None => println!("rustkernel: no PVH start_info"),
     }
-    println!("rustkernel: {} syscalls known, 0 implemented", syscall::table::COUNT);
-    println!("rustkernel: no init support yet, halting");
+    println!("rustkernel: {} syscalls known, write/exit_group live", syscall::table::COUNT);
+    // The syscall entry self-test drops to ring 3 and never returns.
+    arch::syscall::selftest();
     halt()
 }
 

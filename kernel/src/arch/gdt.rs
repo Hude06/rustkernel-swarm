@@ -57,19 +57,22 @@ static mut TSS: Tss = Tss {
     iomap_base: size_of::<Tss>() as u16,
 };
 
-/// Code and data descriptors: present, S=1; code is 64-bit (L), data is writable.
+/// Code and data descriptors: present, S=1. Code segments are 64-bit (L set,
+/// D/B clear); data segments set D/B. G is set for both.
 const fn segment(dpl: u64, code: bool) -> u64 {
     let ty = if code { 0b1010 } else { 0b0010 }; // execute/read, or read/write
-    let flags = if code { 0b1010 } else { 0b1100 }; // G | L, or G | D/B
+    // flags nibble (bits 52-55): AVL, L, D/B, G. A 64-bit code segment sets L
+    // (bit 53) and clears D/B (bit 54); a data segment sets D/B. G is always set.
+    let flags = if code { 0b1010 } else { 0b1100 };
     0xffff | (1 << 47) | (dpl << 45) | (1 << 44) | (ty << 40) | (0xf << 48) | (flags << 52)
 }
 
 static mut GDT: [u64; 7] = [
     0,
-    segment(0, true),  // 0x08 kernel code
+    segment(0, true),  // 0x08 kernel code (64-bit)
     segment(0, false), // 0x10 kernel data
     segment(3, false), // 0x18 user data
-    segment(3, true),  // 0x20 user code
+    segment(3, true),  // 0x20 user code (64-bit: L set)
     0,                 // 0x28 TSS, low half (filled in by init)
     0,                 //      TSS, high half
 ];

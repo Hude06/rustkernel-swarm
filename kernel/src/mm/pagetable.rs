@@ -177,6 +177,18 @@ impl AddressSpace {
                 t.addr()
             };
             write(pt, pt_index(virt), ent(frame.addr(), PRESENT | flags.bits()));
+            // A ring-3 instruction fetch of this page must pass the U/S check at
+            // every level of the walk, not just the leaf, so propagate USER into
+            // the PML4E, PDPT and PD entries that lead to it. Harmless for
+            // supervisor-only mappings (the bit is ignored above the leaf).
+            if flags.bits() & USER != 0 {
+                let pi = pml4_index(virt);
+                write(self.pml4.addr(), pi, read(self.pml4.addr(), pi) | USER);
+                let di = pdpt_index(virt);
+                write(pdpt, di, read(pdpt, di) | USER);
+                let xi = pd_index(virt);
+                write(pd, xi, read(pd, xi) | USER);
+            }
         }
         Ok(())
     }
