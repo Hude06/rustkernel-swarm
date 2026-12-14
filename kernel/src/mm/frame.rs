@@ -147,6 +147,43 @@ impl FrameAllocator {
         None
     }
 
+    /// Hand out `count` physically contiguous free frames, or `None` when no
+    /// such run exists. Scans the bitmap for the first run of `count`
+    /// *adjacent* free frames and marks the whole run used in one pass, so a
+    /// failed attempt never leaves stray frames allocated.
+    pub fn alloc_contig(&mut self, count: usize) -> Option<PhysFrame> {
+        if count == 0 || count > MAX_FRAMES || self.free < count {
+            return None;
+        }
+        let mut run_start = 0usize;
+        let mut run = 0usize;
+        let mut w = self.hint;
+        for _ in 0..BITS_WORDS {
+            let mut word = !self.bitmap[w]; // 1 bit = frame free
+            while word != 0 {
+                let t = word.trailing_zeros();
+                word &= word - 1;
+                let idx = w * 64 + t as usize;
+                // A run only counts while its frames are adjacent: a free
+                // frame that does not follow the previous one restarts here.
+                if run == 0 || idx != run_start + run {
+                    run_start = idx;
+                    run = 0;
+                }
+                run += 1;
+                if run == count {
+                    for i in 0..count {
+                        self.set(run_start + i, true);
+                    }
+                    self.hint = run_start / 64;
+                    return Some(PhysFrame(run_start * FRAME_SIZE));
+                }
+            }
+            w = (w + 1) % BITS_WORDS;
+        }
+        None
+    }
+
     /// Return a frame to the free list. Frames are never double-freed here;
     /// passing an already-free frame is ignored.
     pub fn dealloc_frame(&mut self, f: PhysFrame) {
