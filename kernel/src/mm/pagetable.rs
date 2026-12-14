@@ -87,6 +87,12 @@ impl PageFlags {
     pub const fn bits(self) -> u64 {
         self.0
     }
+    /// Rebuild a `PageFlags` from raw bits (used by the ELF loader to combine
+    /// USER, WRITE and NO_EXECUTE).
+    #[inline]
+    pub const fn from_bits(bits: u64) -> PageFlags {
+        PageFlags(bits)
+    }
     #[inline]
     pub const fn contains(self, other: PageFlags) -> bool {
         self.0 & other.0 == other.0

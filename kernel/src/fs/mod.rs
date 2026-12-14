@@ -58,6 +58,7 @@ impl Node {
         }
     }
 
+    #[allow(dead_code)] // used by readlink/lstat once the VFS grows them
     pub fn as_symlink(&self) -> Option<&[u8]> {
         match self {
             Node::Symlink { target, .. } => Some(target),

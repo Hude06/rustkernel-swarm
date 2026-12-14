@@ -39,12 +39,14 @@ pub fn copy_to_user(user_dst: usize, src: *const u8, n: usize) -> isize {
 }
 
 /// Copy a `Copy` value from the user pointer `user_src` into `dst`.
+#[allow(dead_code)] // syscall files use these as they land
 #[inline]
 pub fn copy_from_user_typed<T: Copy>(dst: *mut T, user_src: usize) -> isize {
     copy_from_user(dst as *mut u8, user_src, core::mem::size_of::<T>())
 }
 
 /// Copy a `Copy` value from `src` into the user pointer `user_dst`.
+#[allow(dead_code)] // syscall files use these as they land
 #[inline]
 pub fn copy_to_user_typed<T: Copy>(user_dst: usize, src: *const T) -> isize {
     copy_to_user(user_dst, src as *const u8, core::mem::size_of::<T>())
