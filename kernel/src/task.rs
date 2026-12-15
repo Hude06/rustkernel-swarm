@@ -318,13 +318,16 @@ fn pick_next() -> Option<usize> {
 /// Blocking waits loop on this. With nothing runnable, halt until the next
 /// timer tick.
 pub fn yield_now() {
+    // SAFETY: the syscall entry clears IF (IA32_FMASK); a blocking wait must
+    // re-enable maskable interrupts or the PIT timer can never be taken.
+    unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
     loop {
         if let Some(i) = pick_next() {
             switch_to(i);
             return;
         }
         // SAFETY: interrupts on so the PIT wakes us; hlt returns on any IRQ.
-        unsafe { core::arch::asm!("sti", "hlt", options(nomem, preserves_flags)) };
+        unsafe { core::arch::asm!("hlt", options(nomem, preserves_flags)) };
     }
 }
 
