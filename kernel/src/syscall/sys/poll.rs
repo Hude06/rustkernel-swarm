@@ -15,23 +15,35 @@ use crate::uaccess;
 
 const POLLIN: i16 = 0x001;
 const POLLOUT: i16 = 0x004;
+const POLLERR: i16 = 0x008;
+const POLLHUP: i16 = 0x010;
 const POLLNVAL: i16 = 0x020;
 const POLLRDNORM: i16 = 0x040;
 const POLLWRNORM: i16 = 0x100;
 
-/// Events reported for one fd, given its open description and requested mask.
+/// Events reported for one fd, given its open description and requested mask,
+/// following Linux's pipe_poll/vfs_poll plus do_pollfd's masking: error and
+/// hangup bits are always reported, otherwise only the requested events are.
 pub fn events_of(of: &crate::fs::vfs::OpenFile, events: i16) -> i16 {
     let mut rev: i16 = 0;
     if let Some(pipe) = &of.pipe {
         let pb = pipe.borrow();
         if of.flags & 3 == O_RDONLY {
-            // Pipe read end: readable once bytes are buffered.
+            // Pipe read end: readable once bytes are buffered; hangup once
+            // the last writer is gone.
             if !pb.buf.is_empty() {
                 rev |= POLLIN | POLLRDNORM;
             }
+            if pb.writers() == 0 {
+                rev |= POLLHUP;
+            }
         } else {
-            // Pipe write end: always writable (the buffer has room).
+            // Pipe write end: always writable (the buffer has room); hangup
+            // once the last reader is gone.
             rev |= POLLOUT | POLLWRNORM;
+            if pb.readers() == 0 {
+                rev |= POLLHUP;
+            }
         }
     } else {
         // Regular files and char devices: honour the requested events.
@@ -42,7 +54,11 @@ pub fn events_of(of: &crate::fs::vfs::OpenFile, events: i16) -> i16 {
             rev |= POLLOUT | POLLWRNORM;
         }
     }
-    rev
+    if rev & (POLLERR | POLLHUP) != 0 {
+        rev
+    } else {
+        rev & events
+    }
 }
 
 pub fn call(args: &Args) -> isize {
@@ -67,6 +83,8 @@ pub fn call(args: &Args) -> isize {
             }),
             Err(_) => POLLNVAL,
         };
+        // An invalid fd reports POLLNVAL, which counts towards the return
+        // value like any other revents bit (Linux's do_pollfd).
         if revents != 0 {
             count += 1;
         }
