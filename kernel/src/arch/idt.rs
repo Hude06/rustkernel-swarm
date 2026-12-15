@@ -10,7 +10,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, USER_CS, USER_DS};
+use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 
 pub const BREAKPOINT: u64 = 3;
 pub const DOUBLE_FAULT: u64 = 8;
@@ -343,6 +343,12 @@ extern "C" fn irq(f: &mut Frame) {
     if f.cs & 3 == 3 {
         f.cs = USER_CS as u64;
         f.ss = USER_DS as u64;
+    } else {
+        // A timer IRQ that lands while the interrupted context is in kernel
+        // mode can carry the TSS slot pair (cs=8/ss=0x18) in its frame;
+        // `iretq` to that mix #GPs. Force the real kernel pair.
+        f.cs = KERNEL_CS as u64;
+        f.ss = KERNEL_DS as u64;
     }
     if crate::task::current_pid() == 0 {
         return; // no task yet (boot self-tests)
