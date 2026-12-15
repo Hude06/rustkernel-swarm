@@ -386,6 +386,9 @@ pub static NAMES: [(usize, &str); COUNT] = [
 
 /// Route syscall `nr` to its implementation in `sys/<name>.rs`.
 pub fn dispatch(nr: usize, args: &Args) -> isize {
+    if let Some(r) = sys::seccomp::filter(nr, args) {
+        return r;
+    }
     let r = dispatch_inner(nr, args);
     if super::TRACE { crate::println!("[{}] {}({:#x}, {:#x}, {:#x}) = {}", crate::task::current_pid(), NAMES.iter().find(|n| n.0 == nr).map_or("?", |n| n.1), args.a0, args.a1, args.a2, r); }
     r
