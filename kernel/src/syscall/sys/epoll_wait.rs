@@ -13,7 +13,9 @@ use crate::syscall::errno::*;
 use crate::syscall::{proc, Args};
 use crate::uaccess;
 
-/// Resolve epfd to its epoll instance, or the error Linux would return.
+/// Resolve epfd to its epoll instance, or the error Linux would return: an
+/// invalid fd is EBADF, a valid fd that is not an epoll instance is EINVAL
+/// (Linux's ep_read rejects a file without eventpoll private data).
 pub fn epoll_of(epfd: i32) -> Result<Rc<RefCell<crate::fs::vfs::Epoll>>, isize> {
     let u = match proc::with(|p| proc::fd_of(p, epfd as i64)) {
         Ok(u) => u,
@@ -21,7 +23,7 @@ pub fn epoll_of(epfd: i32) -> Result<Rc<RefCell<crate::fs::vfs::Epoll>>, isize> 
     };
     match proc::with(|p| p.fds.get(u).and_then(|of| of.ep.clone())) {
         Some(ep) => Ok(ep),
-        None => Err(-ENOTDIR),
+        None => Err(-EINVAL),
     }
 }
 
