@@ -1,8 +1,12 @@
 //! set_tid_address(2), x86-64 syscall 218. Linux: https://man7.org/linux/man-pages/man2/set_tid_address.2.html
-//! Stub: returns -ENOSYS. Its parity item is `set_tid_address` (ref/sysfuzz/gen/set_tid_address.c, if listed).
+//!
+//! Remembers `tidptr` (cleared when the thread exits) and returns the caller's tid. The
+//! pointer is not checked: Linux only uses it at exit.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::proc;
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    proc::with(|p| p.clear_child_tid = args.a0 as u64);
+    super::gettid::call(args)
 }

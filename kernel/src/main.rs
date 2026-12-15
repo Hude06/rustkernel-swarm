@@ -16,6 +16,7 @@ mod fs;
 mod mm;
 mod proc;
 mod serial;
+mod signal;
 mod syscall;
 mod uaccess;
 

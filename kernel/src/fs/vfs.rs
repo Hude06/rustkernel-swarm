@@ -40,6 +40,7 @@ pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_DIRECTORY: u32 = 0o200000;
 pub const O_NOFOLLOW: u32 = 0o400000;
+pub const O_LARGEFILE: u32 = 0o100000;
 
 /// A character device the VFS knows how to read and write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -604,6 +605,15 @@ impl FdTable {
     /// The lowest fd not currently in use.
     pub fn lowest_free(&self) -> u32 {
         let mut fd = 0;
+        while self.entries.contains_key(&fd) {
+            fd += 1;
+        }
+        fd
+    }
+
+    /// The lowest fd at or above `min` not currently in use (F_DUPFD).
+    pub fn lowest_free_from(&self, min: u32) -> u32 {
+        let mut fd = min;
         while self.entries.contains_key(&fd) {
             fd += 1;
         }
