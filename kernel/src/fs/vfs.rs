@@ -1065,6 +1065,17 @@ impl FdTable {
         self.entries.remove(&fd)
     }
 
+    /// Close every fd in `[first, last]` (close_range(2)). Returns the count.
+    pub fn close_range(&mut self, first: u32, last: u32) -> usize {
+        let mut n = 0;
+        let fds: Vec<u32> = self.entries.range(first..=last).map(|(fd, _)| *fd).collect();
+        for fd in fds {
+            self.entries.remove(&fd);
+            n += 1;
+        }
+        n
+    }
+
     /// Every fd whose description has O_CLOEXEC set, lowest first.
     pub fn cloexec_fds(&self) -> Vec<u32> {
         self.entries
