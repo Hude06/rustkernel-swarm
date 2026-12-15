@@ -99,9 +99,9 @@ pub fn zero_inode() -> InodeRef {
     inode(InodeKind::Chr(CharDev::Zero), S_IFCHR | 0o666)
 }
 
-/// Build the VFS tree from an unpacked initramfs node. Symlinks become regular
-/// files holding their target (the VFS does not resolve them yet); device nodes
-/// become character devices.
+/// Build the VFS tree from an unpacked initramfs node. Symlinks become `Link`
+/// inodes holding their target (followed by `walk`); device nodes become
+/// character devices.
 pub fn from_node(node: &Node) -> InodeRef {
     let meta = node.meta();
     match node {
@@ -151,37 +151,6 @@ fn components(path: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Lexically normalise a path: collapse `//`, drop `.` and resolve `..`
-/// (never above the root). Keeps a leading '/' if the path was absolute.
-fn normalize(path: &str) -> String {
-    let abs = path.starts_with('/');
-    let mut comps: Vec<&str> = Vec::new();
-    for c in path.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                comps.pop();
-            }
-            x => comps.push(x),
-        }
-    }
-    let mut s = String::new();
-    if abs {
-        s.push('/');
-    }
-    for (i, c) in comps.iter().enumerate() {
-        if i > 0 {
-            s.push('/');
-        }
-        s.push_str(c);
-    }
-    if s.is_empty() {
-        if abs { "/".to_string() } else { String::new() }
-    } else {
-        s
-    }
-}
-
 /// Resolve `path` to an inode, or `None` if it does not exist. Symlinks are
 /// followed (up to 40 of them, then ELOOP-style `None`). With `nofollow`, the
 /// final component is not followed (a symlink there resolves to the link).
@@ -195,50 +164,155 @@ pub fn resolve_e(root: &InodeRef, path: &str) -> Result<InodeRef, isize> {
 }
 
 fn resolve_impl(root: &InodeRef, path: &str, nofollow: bool) -> Result<InodeRef, isize> {
-    let mut cur = root.clone();
-    let mut path = normalize(path);
-    let mut links = 0;
-    'outer: loop {
-        let comps = components(&path);
-        for (i, comp) in comps.iter().enumerate() {
-            let last = i + 1 == comps.len();
-            let next = match cur.borrow().children.get(*comp).cloned() {
-                Some(n) => n,
-                None => {
-                    // Walking through a non-directory is ENOTDIR.
-                    if !matches!(cur.borrow().kind, InodeKind::Dir) {
-                        return Err(ENOTDIR);
-                    }
-                    return Err(ENOENT);
-                }
-            };
-            cur = next;
-            if matches!(cur.borrow().kind, InodeKind::Link) && !(nofollow && last) {
-                if links >= 40 {
-                    return Err(ELOOP);
-                }
-                links += 1;
-                let target =
-                    String::from_utf8_lossy(&cur.borrow_mut().data).into_owned();
-                if target.starts_with('/') {
-                    path = target;
-                } else {
-                    // Relative to the directory holding the link.
-                    let mut s = String::new();
-                    for c in &comps[..comps.len() - 1] {
-                        s.push('/');
-                        s.push_str(c);
-                    }
-                    s.push('/');
-                    s.push_str(&target);
-                    path = normalize(&s);
-                }
-                cur = root.clone();
-                continue 'outer;
-            }
-        }
-        return Ok(cur);
+    walk(root, path, !nofollow)
+}
+
+/// Physical path walk, as Linux's `link_path_walk`: every component is looked
+/// up in the directory reached so far, `..` goes back to the real parent (so
+/// `link/..` is the parent of the link's target, not of the link), symlinks
+/// in the middle of a path are always followed and the final one only with
+/// `follow_last` (or when the path ends in '/'). Walking through a
+/// non-directory is ENOTDIR, a missing entry ENOENT, more than 40 links ELOOP.
+/// Relative paths start at `root` (callers pass absolute paths).
+fn walk(root: &InodeRef, path: &str, follow_last: bool) -> Result<InodeRef, isize> {
+    if path.is_empty() {
+        return Err(ENOENT);
     }
+    let trailing_slash = path.ends_with('/');
+    // The ancestors of the current inode; `stack.last()` is where we are.
+    let mut stack: Vec<InodeRef> = vec![root.clone()];
+    // Components still to walk, in reverse (so pushing a link target is cheap).
+    let mut todo: Vec<String> = path.split('/').filter(|c| !c.is_empty()).rev().map(|c| c.to_string()).collect();
+    let mut links = 0;
+    while let Some(comp) = todo.pop() {
+        let cur = stack.last().unwrap().clone();
+        if !matches!(cur.borrow().kind, InodeKind::Dir) {
+            return Err(ENOTDIR);
+        }
+        match comp.as_str() {
+            "." => continue,
+            ".." => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let next = cur.borrow().children.get(&comp).cloned().ok_or(ENOENT)?;
+        let last = todo.is_empty();
+        let is_link = matches!(next.borrow().kind, InodeKind::Link);
+        if is_link && (!last || follow_last || trailing_slash) {
+            links += 1;
+            if links > 40 {
+                return Err(ELOOP);
+            }
+            let target = String::from_utf8_lossy(&next.borrow().data).into_owned();
+            if target.is_empty() {
+                return Err(ENOENT);
+            }
+            if target.starts_with('/') {
+                stack.truncate(1);
+            }
+            for c in target.split('/').filter(|c| !c.is_empty()).rev() {
+                todo.push(c.to_string());
+            }
+            continue;
+        }
+        stack.push(next);
+    }
+    let end = stack.pop().unwrap();
+    if trailing_slash && !matches!(end.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    Ok(end)
+}
+
+/// Split `path` into its parent directory (fully resolved) and final name,
+/// for calls that create or remove an entry (mkdir, symlink, unlink...).
+/// The name may be "." or ".."; callers decide what that means. A path with
+/// no final name (`/`) yields the root and an empty name.
+pub fn lookup_parent(root: &InodeRef, path: &str) -> Result<(InodeRef, String), isize> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    let trimmed = path.trim_end_matches('/');
+    let (dir, name) = match trimmed.rfind('/') {
+        Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
+        None => ("", trimmed),
+    };
+    let parent = if dir.is_empty() {
+        if path.starts_with('/') { root.clone() } else { walk(root, ".", true)? }
+    } else {
+        walk(root, dir, true)?
+    };
+    if !matches!(parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    Ok((parent, name.to_string()))
+}
+
+/// O_CREAT's create step for a path that did not resolve: make a regular
+/// file at `path`, but if the final component is a dangling symlink create
+/// its target instead (as Linux does), unless `excl` (then EEXIST).
+pub fn create_follow(root: &InodeRef, path: &str, mode: u32, excl: bool) -> Result<InodeRef, isize> {
+    let mut path = path.to_string();
+    for _ in 0..=40 {
+        let (parent, name) = lookup_parent(root, &path)?;
+        if name.is_empty() || name == "." || name == ".." || path.ends_with('/') {
+            return Err(EISDIR);
+        }
+        let existing = parent.borrow().children.get(&name).cloned();
+        match existing {
+            None => {
+                let f = inode(InodeKind::File, S_IFREG | (mode & 0o7777));
+                parent.borrow_mut().children.insert(name, f.clone());
+                return Ok(f);
+            }
+            Some(c) if matches!(c.borrow().kind, InodeKind::Link) => {
+                if excl {
+                    return Err(EEXIST);
+                }
+                let target = String::from_utf8_lossy(&c.borrow().data).into_owned();
+                path = if target.starts_with('/') {
+                    target
+                } else {
+                    let dir = &path[..path.rfind('/').map(|i| i + 1).unwrap_or(0)];
+                    let mut s = dir.to_string();
+                    s.push_str(&target);
+                    s
+                };
+            }
+            Some(_) => return Err(EEXIST),
+        }
+    }
+    Err(ELOOP)
+}
+
+/// The absolute path of `target` in the tree under `root` (directories only
+/// are searched through), or `None` if it is not reachable. Used to turn a
+/// directory fd into a path for the *at() calls.
+pub fn path_of(root: &InodeRef, target: &InodeRef) -> Option<String> {
+    if Rc::ptr_eq(root, target) {
+        return Some("/".to_string());
+    }
+    fn rec(dir: &InodeRef, target: &InodeRef, prefix: &mut String) -> bool {
+        for (name, child) in dir.borrow().children.iter() {
+            let len = prefix.len();
+            prefix.push('/');
+            prefix.push_str(name);
+            if Rc::ptr_eq(child, target) {
+                return true;
+            }
+            if matches!(child.borrow().kind, InodeKind::Dir) && rec(child, target, prefix) {
+                return true;
+            }
+            prefix.truncate(len);
+        }
+        false
+    }
+    let mut s = String::new();
+    if rec(root, target, &mut s) { Some(s) } else { None }
 }
 
 /// Resolve like `resolve`, but fail with ELOOP if the final component is a

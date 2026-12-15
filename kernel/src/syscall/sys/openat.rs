@@ -35,8 +35,20 @@ pub fn call(args: &Args) -> isize {
             s.push_str(&path);
             s
         };
+        let excl = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+        // O_CREAT|O_EXCL never follows the final component: any entry there,
+        // even a dangling or looping symlink, is EEXIST.
+        let inode = if excl {
+            match vfs::resolve_noFollow(&p.root, &full, true) {
+                Ok(_) => return Err(EEXIST),
+                Err(ENOENT) => {
+                    let umask = crate::proc::with(|q| q.umask) as u32;
+                    vfs::create_follow(&p.root, &full, mode & !umask, true)?
+                }
+                Err(e) => return Err(e),
+            }
         // O_NOFOLLOW applies to the final component only.
-        let inode = if flags & O_NOFOLLOW != 0 {
+        } else if flags & O_NOFOLLOW != 0 {
             match vfs::resolve_noFollow(&p.root, &full, true) {
                 Ok(i) => {
                     if matches!(i.borrow().kind, vfs::InodeKind::Link) {
@@ -55,7 +67,8 @@ pub fn call(args: &Args) -> isize {
                     i
                 }
                 Err(ENOENT) if flags & O_CREAT != 0 => {
-                    match vfs::create(&p.root, &full, mode) {
+                    let umask = crate::proc::with(|q| q.umask) as u32;
+                    match vfs::create_follow(&p.root, &full, mode & !umask, flags & O_EXCL != 0) {
                         Ok(i) => i,
                         Err(e) => return Err(e),
                     }
