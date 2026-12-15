@@ -14,6 +14,7 @@
  * On a kernel without SMP the affinity masks differ from Linux's (one CPU),
  * so the check fails loudly.
  */
+#define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -91,11 +92,11 @@ int main(void) {
     unsigned long s = 987654321ul + SEED;
 
     /* --- A: the CPU mask the kernel reports --- */
-    unsigned char mask[64];
-    memset(mask, 0, sizeof mask);
-    int n = sched_getaffinity(0, sizeof mask, mask);
+    cpu_set_t mask;
+    memset(&mask, 0, sizeof mask);
+    int n = sched_getaffinity(0, sizeof mask, &mask);
     printf("A getaff n=%d mask=", n);
-    for (int i = 0; i < 8; i++) printf("%02x", mask[i]);
+    for (int i = 0; i < 8; i++) printf("%02x", ((unsigned char *)&mask)[i]);
     printf("\n");
 
     /* --- B/C: pin to cpu 1, then to cpus 1+2, reading back each time --- */
@@ -104,22 +105,22 @@ int main(void) {
     CPU_SET(1, &cs);
     int r1 = sched_setaffinity(0, sizeof cs, &cs);
     CPU_ZERO(&cs);
-    n = sched_getaffinity(0, sizeof mask, mask);
+    n = sched_getaffinity(0, sizeof mask, &mask);
     printf("B set1 r=%d mask=", r1);
-    for (int i = 0; i < 8; i++) printf("%02x", mask[i]);
+    for (int i = 0; i < 8; i++) printf("%02x", ((unsigned char *)&mask)[i]);
     printf("\n");
     CPU_ZERO(&cs);
     CPU_SET(1, &cs);
     CPU_SET(2, &cs);
     int r2 = sched_setaffinity(0, sizeof cs, &cs);
     CPU_ZERO(&cs);
-    n = sched_getaffinity(0, sizeof mask, mask);
+    n = sched_getaffinity(0, sizeof mask, &mask);
     printf("C set12 r=%d mask=", r2);
-    for (int i = 0; i < 8; i++) printf("%02x", mask[i]);
+    for (int i = 0; i < 8; i++) printf("%02x", ((unsigned char *)&mask)[i]);
     printf("\n");
     /* back to all cpus for the workload */
-    for (int i = 0; i < 64; i++) mask[i] = 0xff;
-    sched_setaffinity(0, sizeof mask, mask);
+    memset(&mask, 0xff, sizeof mask);
+    sched_setaffinity(0, sizeof mask, &mask);
 
     /* --- D: barrier-synchronized workers + a detached racer --- */
     pthread_barrier_init(&bar, NULL, MAXT + 1);
