@@ -42,5 +42,13 @@ pub fn sendmsg_at(fd: u32, mh: usize, flags: u32) -> isize {
         }
         data.extend_from_slice(&b);
     }
-    send_from(fd, &data, flags & MSG_DONTWAIT != 0)
+    let dest = if hdr.name != 0 {
+        match super::sendto::read_sockaddr_in(hdr.name as usize, hdr.namelen as usize) {
+            Ok(d) => d,
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    send_from(fd, &data, flags & MSG_DONTWAIT != 0, dest)
 }

@@ -3,6 +3,7 @@
 //! none (a socketpair end has no name).
 
 use super::getsockname::write_name;
+use crate::fs::socket;
 use crate::syscall::errno::*;
 use crate::syscall::{proc, Args};
 
@@ -16,6 +17,10 @@ pub fn call(args: &Args) -> isize {
         Some(s) => s,
         None => return -ENOTSOCK,
     };
+    if sk.borrow().domain == socket::AF_INET {
+        let laddr = sk.borrow().peer.as_ref().and_then(|p| p.borrow().laddr);
+        return super::getsockname::write_name_inet(args.a1, args.a2, &laddr);
+    }
     let path = match sk.borrow().peer.as_ref() {
         Some(p) => p.borrow().path.clone(),
         None => return -ENOTCONN,

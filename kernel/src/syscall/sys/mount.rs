@@ -1,8 +1,12 @@
 //! mount(2), x86-64 syscall 165. Linux: https://man7.org/linux/man-pages/man2/mount.2.html
 //!
-//! This kernel has no real mount table; a missing source/target path is
-//! -ENOENT and a NULL pointer is -EFAULT.
+//! Supports the two pseudo-filesystems the procfs milestone mounts: `proc`
+//! and `sysfs`. A mount records the target path and the generated root inode
+//! in the VFS mount table; the path walk then serves that subtree. Other
+//! filesystem types are not supported yet (-EINVAL), and a NULL pointer is
+//! -EFAULT.
 
+use crate::fs::{procfs, vfs};
 use crate::syscall::errno::*;
 use crate::syscall::Args;
 use crate::uaccess;
@@ -20,18 +24,24 @@ fn cstr(ptr: usize) -> Result<alloc::string::String, isize> {
 }
 
 pub fn call(args: &Args) -> isize {
-    let _src = match cstr(args.a0) {
+    let src = match cstr(args.a0) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let _tgt = match cstr(args.a1) {
+    let tgt = match cstr(args.a1) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let _fst = match cstr(args.a2) {
+    let fst = match cstr(args.a2) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    // No mount table: the target never exists.
-    -ENOENT
+    let root = match fst.as_str() {
+        "proc" => procfs::build_procfs(),
+        "sysfs" => procfs::build_sysfs(),
+        _ => return -EINVAL,
+    };
+    let _ = src;
+    vfs::add_mount(&tgt, &fst, root);
+    0
 }

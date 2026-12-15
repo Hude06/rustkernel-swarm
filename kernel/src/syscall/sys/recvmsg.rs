@@ -44,7 +44,8 @@ pub fn recvmsg_at(fd: u32, mh: usize, flags: u32) -> isize {
         total = total.saturating_add(iov.len as usize);
     }
     let mut data = alloc::vec![0u8; total];
-    let n = recv_into(fd, &mut data, flags & MSG_DONTWAIT != 0);
+    let (addr, alen) = if hdr.name != 0 { (hdr.name as usize, hdr.namelen as usize) } else { (0, 0) };
+    let n = recv_into(fd, &mut data, flags & MSG_DONTWAIT != 0, addr, alen);
     match n {
         n if n >= 0 => {
             let n = n as usize;

@@ -57,6 +57,47 @@ pub fn call(args: &Args) -> isize {
         Some(s) => s,
         None => return -ENOTSOCK,
     };
+    if sk.borrow().domain == socket::AF_INET {
+        let laddr = sk.borrow().laddr;
+        return write_name_inet(args.a1, args.a2, &laddr);
+    }
     let path = sk.borrow().path.clone();
     write_name(args.a1, args.a2, &path)
+}
+
+/// Fill a user sockaddr_in from a bound inet address (port bytes + address).
+/// Like `write_name`, the stored length governs how much is copied.
+pub fn write_name_inet(ua: usize, lenp: usize, laddr: &Option<[u8; 6]>) -> isize {
+    let mut buf = [0u8; 8];
+    match laddr {
+        Some(a) => {
+            buf[0] = socket::AF_INET as u8;
+            buf[1] = 0;
+            buf[2..4].copy_from_slice(&a[..2]);
+            buf[4..8].copy_from_slice(&a[2..6]);
+        }
+        None => buf[0] = 0, // family 0, as for an unbound AF_UNIX socket
+    }
+    let full_len = 8usize;
+    let mut cur = full_len as u32;
+    if lenp != 0 {
+        let mut l = [0u8; 4];
+        let r = uaccess::copy_from_user(l.as_mut_ptr(), lenp, 4);
+        if r != 0 {
+            return r;
+        }
+        cur = u32::from_ne_bytes(l);
+    }
+    let n = core::cmp::min(cur as usize, full_len);
+    let r = uaccess::copy_to_user(ua, buf.as_ptr(), n);
+    if r != 0 {
+        return r;
+    }
+    if lenp != 0 {
+        let r = uaccess::copy_to_user(lenp, (full_len as u32).to_ne_bytes().as_ptr(), 4);
+        if r != 0 {
+            return r;
+        }
+    }
+    0
 }
