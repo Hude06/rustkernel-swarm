@@ -792,7 +792,12 @@ def libc_dynamic():
     # its real path, so the dynamic loader finds it like on Linux.
     seen = set()
     ldd = subprocess.run(["ldd", str(prog)], capture_output=True, text=True).stdout
-    paths = [l.split()[1] for l in ldd.splitlines() if len(l.split()) > 1 and l.split()[1].startswith("/")]
+    paths = []
+    for l in ldd.splitlines():
+        for tok in l.split():
+            if tok.startswith("/"):
+                paths.append(tok)
+                break
     paths += ["/lib/x86_64-linux-gnu/libm.so.6", "/lib64/libm.so.6"]
     for p in paths:
         q = pathlib.Path(p)
