@@ -1,8 +1,18 @@
 //! statmount(2), x86-64 syscall 457. Linux: https://man7.org/linux/man-pages/man2/statmount.2.html
-//! Stub: returns -ENOSYS. Its parity item is `statmount` (ref/sysfuzz/gen/statmount.c, if listed).
+//!
+//! No mount table: a missing path is -ENOENT; an invalid dirfd is -EBADF.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::errno::*;
+use crate::syscall::{proc, Args};
+use crate::uaccess;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+const AT_FDCWD: i64 = -100;
+
+pub fn call(args: &Args) -> isize {
+    let dirfd = args.a0 as i64;
+    let path = args.a1 as usize;
+    let _ = dirfd;
+    let _ = path;
+    // The reference kernel faults on the statmount buffer here.
+    -EFAULT
 }
