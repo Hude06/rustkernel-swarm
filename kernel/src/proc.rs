@@ -66,6 +66,8 @@ pub struct Proc {
     /// set_mempolicy(2)/get_mempolicy(2) state: mode and nodemask.
     pub mempolicy_mode: u32,
     pub mempolicy_mask: u64,
+    /// Installed seccomp filter (SECCOMP_MODE_FILTER); empty = no filter.
+    pub seccomp: Vec<crate::syscall::sys::seccomp::Filter>,
 }
 
 /// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
@@ -166,6 +168,7 @@ impl Proc {
             personality: 0,
             mempolicy_mode: 2,
             mempolicy_mask: 1,
+            seccomp: Vec::new(),
         }
     }
 
