@@ -145,22 +145,32 @@ int main(void) {
     { struct sigaction dfl = { .sa_handler = SIG_DFL }; sigemptyset(&dfl.sa_mask);
       sigaction(SIGCHLD, &dfl, NULL); } /* later forks must not emit chld-handler lines */
 
-    /* t7: SIGPIPE — write to a pipe with no reader kills the writer. */
+    /* t7: SIGPIPE — write to a pipe with no reader kills the writer.
+     * The parent closes BOTH pipe ends and then releases the child through a
+     * sync pipe, so the write is guaranteed to happen with no reader left
+     * (otherwise the parent's own fds[0] would keep the pipe open). */
     {
-        int fds[2];
+        int fds[2], sync[2];
         pipe(fds);
+        pipe(sync);
         pid_t p = fork();
         if (p == 0) {
             close(fds[0]);
+            close(sync[1]);
+            char b;
+            read(sync[0], &b, 1);
             write(fds[1], "x", 1);
             printf("sigpipe write survived (wrong)\n");
             _exit(0);
         }
         close(fds[1]);
+        close(fds[0]);
+        write(sync[1], "go", 1);
+        close(sync[1]);
         int st;
         waitpid(p, &st, 0);
         printf("sigpipe died=%d sig=%d\n", WIFSIGNALED(st), WIFSIGNALED(st) ? WTERMSIG(st) : 0);
-        close(fds[0]);
+        close(sync[0]);
     }
 
     /* t8: alarm(1) + pause; handler fires, pause returns. */
