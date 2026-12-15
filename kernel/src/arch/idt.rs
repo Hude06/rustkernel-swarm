@@ -83,7 +83,67 @@ isr_stubs:
 extern "C" {
     /// Entry stubs for vectors 0-31, in vector order.
     static isr_stubs: [u64; 32];
+    /// Entry stubs for vectors 32-47 (the PIC IRQs), in vector order.
+    static irq_stubs: [u64; 16];
 }
+
+global_asm!(
+    r#"
+    .section .text
+    .irp n, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
+irq_stub_\n:
+    push 0
+    push \n
+    jmp irq_common
+    .endr
+
+irq_common:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    cld
+    call {handler}
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 16
+    iretq
+
+    .section .rodata
+    .p2align 3
+    .global irq_stubs
+irq_stubs:
+    .irp n, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
+    .quad irq_stub_\n
+    .endr
+    "#,
+    handler = sym irq,
+);
 
 /// What `isr_common` leaves on the stack: saved registers (last pushed first), the stub's
 /// vector and error code, then the CPU's interrupt frame.
@@ -162,11 +222,15 @@ pub(super) fn init() {
     unsafe {
         let idt = &raw mut IDT;
         let stubs = &raw const isr_stubs;
+        let irqs = &raw const irq_stubs;
         for v in 0..32 {
             let ist = if v as u64 == DOUBLE_FAULT { IST_DOUBLE_FAULT } else { 0 };
             // int3 may be used from user space (debuggers), as on Linux.
             let dpl = if v as u64 == BREAKPOINT { 3 } else { 0 };
             (*idt)[v] = Gate::new((*stubs)[v], ist, dpl);
+        }
+        for v in 32..48 {
+            (*idt)[v] = Gate::new((*irqs)[v - 32], 0, 0);
         }
         let ptr = DescriptorPointer { limit: (size_of::<[Gate; 256]>() - 1) as u16, base: idt as u64 };
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
@@ -265,4 +329,12 @@ extern "C" fn exception(f: &mut Frame) {
     }
     crate::serial::write_byte(b'\n');
     crate::halt();
+}
+
+/// The PIC IRQ handler: end the interrupt and run the scheduler tick. Only
+/// IRQ0 (the PIT) is unmasked, so every IRQ is a timer tick.
+extern "C" fn irq(f: &mut Frame) {
+    super::timer::eoi();
+    let _ = f;
+    crate::task::timer_tick();
 }
