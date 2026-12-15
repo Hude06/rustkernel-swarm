@@ -329,7 +329,7 @@ pub fn handle_page_fault(addr: usize, error_code: u64) -> bool {
             let Some(frame) = alloc_frame() else { return false };
             unsafe {
                 for i in (0..FRAME_SIZE).step_by(8) {
-                    core::ptr::write_volatile((frame.addr() + i) as *mut u64, 0);
+                    core::ptr::write_volatile(crate::mm::phys_to_virt(frame.addr() + i) as *mut u64, 0);
                 }
             }
             let r = space
