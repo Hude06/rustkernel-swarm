@@ -12,6 +12,7 @@
 
 use core::ptr;
 use crate::mm::frame::{alloc_frame, boot_pml4, dealloc_frame, PhysFrame, FRAME_SIZE};
+use crate::mm::phys_to_virt;
 
 // Page-table entry flags.
 const PRESENT: u64 = 1 << 0;
@@ -48,11 +49,13 @@ fn page_offset(v: usize) -> usize {
 
 #[inline]
 unsafe fn read(table: usize, index: usize) -> u64 {
-    ptr::read_volatile((table + index * 8) as *const u64)
+    // `table` is a physical address; reach it through the direct map so the
+    // walk works while a user CR3 (which shadows the identity map) is live.
+    ptr::read_volatile(phys_to_virt(table + index * 8) as *const u64)
 }
 #[inline]
 unsafe fn write(table: usize, index: usize, value: u64) {
-    ptr::write_volatile((table + index * 8) as *mut u64, value);
+    ptr::write_volatile(phys_to_virt(table + index * 8) as *mut u64, value);
     // Make the write visible to the MMU before anything reads the table again.
     core::arch::asm!("mfence", options(nomem, nostack, preserves_flags));
 }
@@ -138,6 +141,15 @@ impl AddressSpace {
             // identity-mapped kernel half is reachable through fresh tables.
             let boot_pdpt = (read(boot_pml4().addr(), 0) & ADDR_MASK) as usize;
             clone_table(boot_pdpt, pdpt.addr(), 3);
+            // A second, private copy of the direct map for PML4[256], so the
+            // kernel can still reach phys_to_virt() while this space is live.
+            // It must be its own tables, not the boot PDPT: `destroy` frees
+            // every non-leaf PML4 entry's subtree, and sharing would free the
+            // boot's identity-map tables out from under the kernel.
+            let pdpt2 = alloc_frame().ok_or(MapError::OutOfFrames)?;
+            zero_table(pdpt2.addr());
+            clone_table(boot_pdpt, pdpt2.addr(), 3);
+            write(pml4.addr(), 256, ent(pdpt2.addr(), PRESENT | WRITE));
         }
         Ok(AddressSpace { pml4, owned: true })
     }

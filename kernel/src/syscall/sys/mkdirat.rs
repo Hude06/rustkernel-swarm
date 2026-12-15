@@ -1,49 +1,24 @@
 //! mkdirat(2), x86-64 syscall 258. Linux: https://man7.org/linux/man-pages/man2/mkdir.2.html
 
-use alloc::string::ToString;
-use alloc::vec;
-
 use crate::fs::vfs::{self, S_IFDIR};
-use crate::syscall::{errno::*, proc, Args};
+use crate::syscall::{at, errno::*, proc, Args};
 
 pub fn call(args: &Args) -> isize {
-    let dirfd = args.a0 as i64;
-    let path_ptr = args.a1;
+    let dirfd = args.a0 as i32 as i64;
     let mode = args.a2 as u32;
-    if dirfd != proc::AT_FDCWD && proc::with(|p| p.fds.get(dirfd as u32).is_none()) {
-        return -EBADF;
-    }
-    let path = match proc::user_path(path_ptr) {
+    let path = match at::user_path(args.a1) {
         Ok(s) => s,
-        Err(e) => return e,
+        Err(e) => return -e,
     };
+    let umask = crate::proc::with(|q| q.umask) as u32;
     proc::with(|p| -> Result<isize, isize> {
-        if path.is_empty() {
-            return Err(ENOENT);
-        }
-        let full = if path.starts_with('/') {
-            path.clone()
-        } else {
-            let mut s = p.cwd.clone();
-            if !s.ends_with('/') {
-                s.push('/');
-            }
-            s.push_str(&path);
-            s
-        };
-        if vfs::resolve(&p.root, &full).is_some() {
+        let full = at::abs_path(p, dirfd, &path)?;
+        let (parent, name) = vfs::lookup_parent(&p.root, &full)?;
+        // Any existing entry, including a dangling symlink, is EEXIST.
+        if name.is_empty() || name == "." || name == ".." || parent.borrow().children.contains_key(&name) {
             return Err(EEXIST);
         }
-        // Parent must exist and be a directory.
-        let parent = match vfs::parent_of(&p.root, &full) {
-            Some(pp) => pp,
-            None => return Err(ENOENT),
-        };
-        if !matches!(parent.borrow().kind, vfs::InodeKind::Dir) {
-            return Err(ENOTDIR);
-        }
-        let d = vfs::inode(vfs::InodeKind::Dir, S_IFDIR | (mode & 0o7777));
-        let name = full.rsplit('/').next().unwrap_or("").to_string();
+        let d = vfs::inode(vfs::InodeKind::Dir, S_IFDIR | (mode & 0o1777 & !umask));
         parent.borrow_mut().children.insert(name, d);
         Ok(0)
     })

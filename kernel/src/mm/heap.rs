@@ -12,6 +12,10 @@
 //! honoured by shifting the block forward in the bump path; the free list only
 //! reuses a block whose data already meets the requested alignment.
 //!
+//! Block addresses are stored as *virtual* addresses in the direct map
+//! (`phys_to_virt`), not physical ones: once the heap grows past phys 0x400000
+//! the identity map is shadowed by user mappings while a user CR3 is live.
+//!
 //! This toolchain's `GlobalAlloc` methods take `&self`, so the heap state lives
 //! behind `UnsafeCell`s. That is sound while the kernel is single-threaded; a
 //! lock belongs here once interrupts or SMP arrive.
@@ -19,6 +23,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use crate::mm::frame::{alloc_frame, frames, FRAME_SIZE};
+use crate::mm::phys_to_virt;
 
 /// Bytes of metadata kept ahead of every block's data.
 const HEADER: usize = 16;
@@ -109,7 +114,7 @@ unsafe impl GlobalAlloc for KernelHeap {
             }
             let count = (need + FRAME_SIZE - 1) / FRAME_SIZE;
             let first = match frames().alloc_contig(count) {
-                Some(f) => f.addr(),
+                Some(f) => phys_to_virt(f.addr()),
                 None => return core::ptr::null_mut(),
             };
             // Place the block so its data meets the requested alignment; the
@@ -138,8 +143,8 @@ unsafe impl GlobalAlloc for KernelHeap {
                 Some(f) => f,
                 None => return core::ptr::null_mut(),
             };
-            *bump = frame.addr();
-            *bump_end = frame.addr() + FRAME_SIZE;
+            *bump = phys_to_virt(frame.addr());
+            *bump_end = phys_to_virt(frame.addr()) + FRAME_SIZE;
             b = *bump;
             let off = (b + HEADER) % align;
             if off != 0 {

@@ -19,6 +19,18 @@ use crate::boot::BootInfo;
 use crate::mm::frame::Region;
 use crate::mm::pagetable::{AddressSpace, PageFlags};
 
+/// Base of the high-half direct map: virtual 0xffff8000_00000000 + phys maps
+/// the first 4 GiB (set up in `crate::boot` as PML4[256]). The identity map
+/// (PML4[0]) is shadowed by user mappings while a user CR3 is live, so every
+/// dereference of a physical address must go through here instead.
+pub const DIRECT_MAP_BASE: usize = 0xffff_8000_0000_0000;
+
+/// Virtual address of physical address `p` in the direct map.
+#[inline]
+pub const fn phys_to_virt(p: usize) -> usize {
+    DIRECT_MAP_BASE + p
+}
+
 /// Build the frame allocator from `info`, reserving the kernel image and the
 /// loader structures `BootInfo` borrows. `start_info_paddr` is the PVH
 /// start_info address `kmain` received.
