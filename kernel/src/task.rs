@@ -16,6 +16,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -28,6 +29,8 @@ const KSTACK_WORDS: usize = 32 * 1024 / 16;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     Runnable,
+    /// Blocked in a futex wait until a FUTEX_WAKE makes it runnable again.
+    Blocked,
     /// Exited; holds the wait status (`code << 8`, or the signal number).
     Zombie(i32),
     /// Auto-reaped on exit (clone(2) with exit_signal 0): not waitable, not
@@ -37,7 +40,10 @@ pub enum State {
 }
 
 pub struct Task {
+    /// The thread-group id (Linux's tgid): what getpid() and wait4 see.
     pub pid: u32,
+    /// This task's thread id (Linux's tid): what gettid() and tgkill see.
+    pub tid: u32,
     pub ppid: u32,
     pub state: State,
     kstack: Box<[u128; KSTACK_WORDS]>,
@@ -45,8 +51,8 @@ pub struct Task {
     rsp: usize,
     fpu: Box<FpuState>,
     fs_base: u64,
-    pub mem: Box<crate::proc::Proc>,
-    pub files: Box<crate::syscall::proc::Proc>,
+    pub mem: Rc<crate::proc::Proc>,
+    pub files: Rc<crate::syscall::proc::Proc>,
     /// The path the running image was exec'd from.
     pub exe: String,
     /// The argv of the current exec (Linux's `mm->arg_start`), for /proc/self/cmdline.
@@ -84,10 +90,22 @@ fn index_of(pid: u32) -> Option<usize> {
     tasks().iter().position(|t| t.pid == pid)
 }
 
-/// The running task's pid (Linux's tgid; also its tid).
+/// The running task's pid (Linux's tgid; also its tid for a single-threaded
+/// process).
 pub fn current_pid() -> u32 {
     // SAFETY: plain read on a single CPU.
     unsafe { CURRENT }
+}
+
+/// The running task's tid (Linux's gettid).
+pub fn current_tid() -> u32 {
+    current().tid
+}
+
+/// Is there a live task with this tid in this thread group? (tgkill's lookup.)
+pub fn task_exists(tid: u32, tgid: u32) -> bool {
+    // SAFETY: single CPU.
+    unsafe { tasks().iter().any(|t| t.tid == tid && t.pid == tgid) }
 }
 
 /// The running task.
@@ -171,9 +189,13 @@ fn new_kstack() -> Box<[u128; KSTACK_WORDS]> {
 /// Make `next` the running task: everything but the stack swap.
 fn install(next: &mut Task) {
     next.mem.vm.space().activate();
-    crate::mm::vma::set_current_ptr(&mut next.mem.vm);
-    crate::proc::set_current(&mut *next.mem);
-    crate::syscall::proc::set_current(&mut *next.files);
+    // SAFETY: the Rc interiors live as long as the task; single CPU.
+    unsafe {
+        let pm = Rc::as_ptr(&next.mem) as *mut crate::proc::Proc;
+        crate::mm::vma::set_current_ptr(&raw mut (*pm).vm);
+        crate::proc::set_current(pm);
+        crate::syscall::proc::set_current(Rc::as_ptr(&next.files) as *mut crate::syscall::proc::Proc);
+    }
     asys::set_kernel_stack(next.kstack_top());
     next.fpu.restore();
     asys::write_fs_base(next.fs_base);
@@ -271,16 +293,41 @@ pub fn timer_tick() {
     }
 }
 
+/// Block the running task on a futex word until `unblock` makes it runnable.
+/// Returns when woken (the waiter list is managed by the futex code).
+pub fn futex_block() {
+    current().state = State::Blocked;
+    yield_now();
+    // A waker set us Runnable before switching back; if we are still Blocked
+    // (spurious), yield again.
+    while current().state == State::Blocked {
+        yield_now();
+    }
+}
+
+/// Make a blocked task runnable again (FUTEX_WAKE).
+pub fn futex_unblock(pid: u32) {
+    // SAFETY: single CPU.
+    unsafe {
+        if let Some(t) = tasks().iter_mut().find(|t| t.pid == pid) {
+            if t.state == State::Blocked {
+                t.state = State::Runnable;
+            }
+        }
+    }
+}
+
 static mut TICKS: u64 = 0;
 static mut SLICE: u64 = SLICE_N;
 
 /// Create /init (pid 1) from a loaded image and run it. Never returns.
 pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, files: crate::syscall::proc::Proc) -> ! {
-    let mem = Box::new(crate::proc::Proc::new(vm, loaded.image_end));
+    let mem = Rc::new(crate::proc::Proc::new(vm, loaded.image_end));
     let frame = UserFrame { rip: loaded.entry as u64, rsp: loaded.rsp as u64, rflags: 0x202, ..Default::default() };
     let pid = alloc_pid();
     let mut t = Box::new(Task {
         pid,
+        tid: pid,
         ppid: 0,
         state: State::Runnable,
         kstack: new_kstack(),
@@ -288,7 +335,7 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         fpu: Box::new(FpuState::initial()),
         fs_base: 0,
         mem,
-        files: Box::new(files),
+        files: Rc::new(files),
         exe: String::from("/init"),
         argv: alloc::vec![Vec::from("/init")],
         clear_child_tid: 0,
@@ -297,6 +344,10 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
+    crate::serial::write_bytes(b"FORK pushed\n");
+    crate::serial::write_byte(b'P');
+    crate::serial::write_byte(0x30 + (pid % 10) as u8);
+    crate::serial::write_bytes(b"\n");
     let i = tasks().len() - 1;
     switch_to(i);
     unreachable!("the boot context is never resumed")
@@ -322,16 +373,17 @@ pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
 /// it in the low flag bits instead).
 pub const SIGCHLD: u64 = 17;
 
-/// fork/vfork/clone: a new process copying the running one. Memory is copied
-/// eagerly (CLONE_VM is treated as a copy too: vfork children only exec or
-/// exit, so they cannot tell). Returns the child's pid to the parent; the
-/// child returns 0 from the same syscall.
+/// fork/vfork/clone: a new task. CLONE_VM (threads) shares the address space
+/// and file table with the parent and joins its thread group (tgid = parent's
+/// pid, new tid); a plain fork copies both eagerly. Returns the child's tid
+/// to the parent; the child returns 0 from the same syscall.
 pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize, tls: u64) -> isize {
-    if flags & CLONE_THREAD != 0 {
-        return -EINVAL; // threads come later
-    }
+    crate::serial::write_bytes(b"FORK enter\n");
     let pid = alloc_pid();
     let parent = current();
+    // A thread joins the parent's thread group: tgid = parent's pid, tid = new.
+    let is_thread = flags & CLONE_THREAD != 0;
+    let tgid = if is_thread { parent.pid } else { pid };
     let mut frame = *asys::user_frame();
     frame.rax = 0;
     if newsp != 0 {
@@ -340,13 +392,24 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
     let mut fpu = Box::new(FpuState::initial());
     fpu.save();
     let fs_base = if flags & CLONE_SETTLS != 0 { tls } else { asys::read_fs_base() };
-    let mut mem = Box::new((*parent.mem).clone());
+    // CLONE_VM (threads) shares the address space and the file table with the
+    // parent; a plain fork copies both.
+    let (mem, files) = if flags & CLONE_VM != 0 {
+        (Rc::clone(&parent.mem), Rc::clone(&parent.files))
+    } else {
+        (Rc::new((*parent.mem).clone()), Rc::new(parent.files.fork_clone()))
+    };
     if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
-        mem.vm.write_bytes(ctid, &(pid as i32).to_le_bytes());
+        // SAFETY: single CPU; the space is shared but nothing else runs here.
+        unsafe { (*vm_ptr(&mem)).write_bytes(ctid, &(pid as i32).to_le_bytes()) };
     }
-    let files = Box::new(parent.files.fork_clone());
+    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
+        let v = pid as i32;
+        crate::uaccess::copy_to_user(ptid, &v as *const i32 as *const u8, 4);
+    }
     let mut t = Box::new(Task {
-        pid,
+        pid: tgid,
+        tid: pid,
         ppid: parent.pid,
         state: State::Runnable,
         kstack: new_kstack(),
@@ -359,14 +422,16 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         argv: parent.argv.clone(),
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
         sleep_ticks: 0,
-        exit_signal,
+        // Threads are never wait4-able (Linux without __WALL), whatever
+        // exit_signal glibc passed.
+        exit_signal: if is_thread { 0 } else { exit_signal },
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
-    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
-        let v = pid as i32;
-        crate::uaccess::copy_to_user(ptid, &v as *const i32 as *const u8, 4);
-    }
+    crate::serial::write_bytes(b"FORK pushed\n");
+    crate::serial::write_byte(b'P');
+    crate::serial::write_byte(0x30 + (pid % 10) as u8);
+    crate::serial::write_bytes(b"\n");
     if flags & CLONE_VFORK != 0 {
         // The parent sleeps until the child execs or exits; running the child
         // until it blocks or finishes is close enough (it exec's at once).
@@ -381,6 +446,15 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
 /// the signal number for a fatal signal). Never returns.
 pub fn exit_current(status: i32) -> ! {
     let me = current();
+    crate::serial::write_bytes(b"EXIT enter pid=");
+    crate::serial::write_byte(0x30 + (me.pid % 10) as u8);
+    crate::serial::write_byte(b' ');
+    crate::serial::write_byte(0x30 + (me.tid % 10) as u8);
+    crate::serial::write_byte(b' ');
+    crate::serial::write_byte(0x30 + ((status >> 8) % 10) as u8);
+    crate::serial::write_bytes(b" sig=");
+    crate::serial::write_byte(0x30 + (status % 10) as u8);
+    crate::serial::write_bytes(b"\n");
     if me.pid == 1 {
         // Linux panics when init exits; the checks have stopped reading by now.
         crate::halt();
@@ -388,10 +462,23 @@ pub fn exit_current(status: i32) -> ! {
     if me.clear_child_tid != 0 {
         let z = 0i32;
         crate::uaccess::copy_to_user(me.clear_child_tid, &z as *const i32 as *const u8, 4);
+        // pthread_join waits on this word: wake it (CLONE_CHILD_CLEARTID).
+        crate::syscall::sys::futex::wake_addr(me.clear_child_tid, 1);
     }
-    // Close every fd now so pipe readers see EOF; memory goes when reaped
+    // set_tid_address's word, if any: same zero-and-wake.
+    let ct = crate::proc::with(|p| p.clear_child_tid);
+    if ct != 0 {
+        let z = 0i32;
+        crate::uaccess::copy_to_user(ct as usize, &z as *const i32 as *const u8, 4);
+        crate::syscall::sys::futex::wake_addr(ct as usize, 1);
+    }
+    // Close every fd now so pipe readers see EOF; a thread (shared file table)
+    // leaves the descriptors open, as Linux does. Memory goes when reaped
     // (its page tables are still loaded in CR3 until the switch below).
-    me.files.fds = crate::fs::vfs::FdTable::new();
+    if Rc::strong_count(&me.files) == 1 {
+        // SAFETY: unique owner; single CPU.
+        unsafe { Rc::get_mut(&mut me.files).unwrap_unchecked().fds = crate::fs::vfs::FdTable::new() };
+    }
     let my_pid = me.pid;
     let auto_reap = me.exit_signal == 0;
     for t in tasks().iter_mut() {
@@ -416,6 +503,32 @@ pub fn exit_current(status: i32) -> ! {
         None => crate::halt(), // nothing left to run
     }
     unreachable!("a zombie is never resumed")
+}
+
+/// exit_group(2): end every task of the calling thread group. The group's
+/// tasks all go Gone (init never reaps); the machine stops when /init's group
+/// goes.
+pub fn exit_group(status: i32) -> ! {
+    let me = current();
+    let tgid = me.pid;
+    if tgid == 1 {
+        crate::halt();
+    }
+    if me.clear_child_tid != 0 {
+        let z = 0i32;
+        crate::uaccess::copy_to_user(me.clear_child_tid, &z as *const i32 as *const u8, 4);
+        crate::syscall::sys::futex::wake_addr(me.clear_child_tid, 1);
+    }
+    for t in tasks().iter_mut() {
+        if t.pid == tgid {
+            t.state = State::Gone;
+        }
+    }
+    match pick_next() {
+        Some(i) => switch_to(i),
+        None => crate::halt(),
+    }
+    unreachable!("an exit_group task is never resumed")
 }
 
 const WNOHANG: usize = 1;
@@ -733,10 +846,18 @@ fn exec_data(data: &[u8], name: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], dept
     // Point of no return: switch to the new image.
     let t = current();
     vm.space().activate();
-    t.mem.exec_replace(vm, loaded.image_end, name);
-    crate::mm::vma::set_current_ptr(&mut t.mem.vm);
-    for fd in t.files.fds.cloexec_fds() {
-        t.files.fds.close(fd);
+    // SAFETY: single CPU; the task owns its Proc.
+    unsafe {
+        Rc::get_mut(&mut t.mem).unwrap_unchecked().exec_replace(vm, loaded.image_end, name);
+        crate::mm::vma::set_current_ptr(vm_ptr(&t.mem));
+    }
+    // SAFETY: single CPU; the task owns its file table (or shares it, and
+    // exec from a non-main thread is out of scope for the checks).
+    unsafe {
+        let pf = Rc::as_ptr(&t.files) as *mut crate::syscall::proc::Proc;
+        for fd in (*pf).fds.cloexec_fds() {
+            (*pf).fds.close(fd);
+        }
     }
     t.exe = String::from(name);
     t.argv = argv;
@@ -747,4 +868,10 @@ fn exec_data(data: &[u8], name: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], dept
     let f = asys::user_frame();
     *f = UserFrame { rip: loaded.entry as u64, rsp: loaded.rsp as u64, rflags: 0x202, ..Default::default() };
     Ok(())
+}
+
+/// Raw pointer to a shared Proc's VMA list (single CPU).
+fn vm_ptr(rc: &Rc<crate::proc::Proc>) -> *mut crate::mm::vma::VmaSpace {
+    // SAFETY: single CPU; the Rc interior outlives the call.
+    unsafe { &raw mut (*(Rc::as_ptr(rc) as *mut crate::proc::Proc)).vm }
 }
