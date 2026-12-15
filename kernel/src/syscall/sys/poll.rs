@@ -54,7 +54,7 @@ pub fn events_of(of: &crate::fs::vfs::OpenFile, events: i16) -> i16 {
             rev |= POLLIN | POLLRDNORM;
         }
         if s.peer_closed {
-            rev |= POLLIN | POLLERR | POLLHUP;
+            rev |= POLLIN | POLLHUP;
         } else {
             rev |= POLLOUT | POLLWRNORM;
         }

@@ -71,15 +71,16 @@ impl Socket {
 
     /// Copy `data` into the peer's receive buffer. Returns the bytes taken.
     pub fn send_to_peer(&mut self, data: &[u8]) -> Result<usize, isize> {
+        // The peer's fd closed: writes fail with EPIPE, as Linux does.
+        if self.peer_closed {
+            return Err(crate::syscall::errno::EPIPE);
+        }
         let peer = match self.peer.as_ref() {
             Some(p) => p.clone(),
             None => return Err(crate::syscall::errno::ENOTCONN),
         };
         let mut pp = peer.borrow_mut();
         if pp.shutdown & 1 != 0 {
-            return Err(crate::syscall::errno::EPIPE);
-        }
-        if pp.peer_closed {
             return Err(crate::syscall::errno::EPIPE);
         }
         let room = SOCK_BUF.saturating_sub(pp.rx.len());
