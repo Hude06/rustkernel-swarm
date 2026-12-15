@@ -318,14 +318,20 @@ fn pick_next() -> Option<usize> {
 /// Blocking waits loop on this. With nothing runnable, halt until the next
 /// timer tick.
 pub fn yield_now() {
-    // SAFETY: the syscall entry clears IF (IA32_FMASK); a blocking wait must
-    // re-enable maskable interrupts or the PIT timer can never be taken.
-    unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
     loop {
-        if let Some(i) = pick_next() {
+        // cli spans pick_next AND switch_to so the timer cannot preempt
+        // between them. Otherwise a task picked here could exit (become a
+        // zombie) before we switch to it, and we would resume a zombie and
+        // hit the "never resumed" unreachable. The target re-enables IF when
+        // it is switched back to (right after its own switch_to returns).
+        unsafe { core::arch::asm!("cli", options(nomem, preserves_flags)) };
+        let picked = pick_next();
+        if let Some(i) = picked {
             switch_to(i);
+            unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
             return;
         }
+        unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
         // SAFETY: interrupts on so the PIT wakes us; hlt returns on any IRQ.
         unsafe { core::arch::asm!("hlt", options(nomem, preserves_flags)) };
     }
