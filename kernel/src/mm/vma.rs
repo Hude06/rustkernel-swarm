@@ -64,6 +64,22 @@ impl Vma {
         }
         f
     }
+
+    /// Public wrapper for `page_flags` (used by `mremap`).
+    pub fn page_flags_pub(&self) -> PageFlags {
+        self.page_flags()
+    }
+}
+
+/// mremap(2) failures.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MremapError {
+    /// Unaligned or empty length.
+    BadRange,
+    /// Bad flags, or `old` is not the start of a mapping of `old_len`.
+    Invalid,
+    /// No free range fits the new size.
+    NoSpace,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -293,6 +309,116 @@ impl VmaSpace {
             backing: VmaBacking::Anonymous,
             name: "anon",
         })
+    }
+
+    /// mremap(2): resize/move the anonymous mapping at `old` of `old_len` to
+    /// `new_len`, at `new_addr` when MREMAP_FIXED. Returns the new address.
+    pub fn mremap(
+        &mut self,
+        old: usize,
+        old_len: usize,
+        new_len: usize,
+        flags: u64,
+        new_addr: usize,
+    ) -> Result<usize, MremapError> {
+        const MAYMOVE: u64 = 1;
+        const FIXED: u64 = 2;
+        const DONTUNMAP: u64 = 4;
+        if old & (FRAME_SIZE - 1) != 0
+            || old_len == 0
+            || old_len & (FRAME_SIZE - 1) != 0
+            || new_len == 0
+            || new_len & (FRAME_SIZE - 1) != 0
+        {
+            return Err(MremapError::BadRange);
+        }
+        if flags & !(MAYMOVE | FIXED | DONTUNMAP) != 0 {
+            return Err(MremapError::Invalid);
+        }
+        let found = self.find(old).copied();
+        let v = *self.find(old).ok_or(MremapError::Invalid)?;
+        if v.start != old || old_len > v.end - old {
+            return Err(MremapError::Invalid);
+        }
+        let target = if flags & FIXED != 0 {
+            if new_addr & (FRAME_SIZE - 1) != 0 {
+                return Err(MremapError::BadRange);
+            }
+            new_addr
+        } else if new_len >= old_len && v.end == old + old_len {
+            // Try to grow in place: [v.end, old+new_len) must be free.
+            let want_end = old + new_len;
+            if self.vmas.iter().all(|x| x.start >= want_end || x.end <= v.end) {
+                old
+            } else {
+                self.find_free_range(new_len, old).ok_or(MremapError::NoSpace)?
+            }
+        } else {
+            self.find_free_range(new_len, old).ok_or(MremapError::NoSpace)?
+        };
+        let pf = v.page_flags_pub();
+        if target == old {
+            // In place: grow or shrink.
+            if new_len > old_len {
+                self.grow_vma(old, v.end, old + new_len)?;
+            } else if new_len < old_len {
+                let mut a = old + new_len;
+                while a < v.end {
+                    self.space.unmap_page(a).ok();
+                    a += FRAME_SIZE;
+                }
+                self.shrink_vma(old, old + new_len);
+            }
+            return Ok(old);
+        }
+        // Move: unmap any target overlap, copy the pages, install the new VMA.
+        self.remove(target, target + new_len);
+        let mut a = old;
+        while a < old + old_len {
+            if let Some(f) = self.space.translate(a) {
+                self.space.map_page(target + (a - old), f, pf).ok();
+            }
+            a += FRAME_SIZE;
+        }
+        self.insert(Vma {
+            start: target,
+            end: target + new_len,
+            prot: v.prot,
+            flags: v.flags,
+            backing: v.backing,
+            name: v.name,
+        })
+        .map_err(|_| MremapError::NoSpace)?;
+        if flags & DONTUNMAP == 0 {
+            let mut a = old;
+            while a < old + old_len {
+                self.space.unmap_page(a).ok();
+                a += FRAME_SIZE;
+            }
+            self.vmas.retain(|x| !(x.start >= old && x.end <= old + old_len));
+        }
+        Ok(target)
+    }
+
+    /// Extend the VMA at `old` so it ends at `new_end` (pages fault on demand).
+    fn grow_vma(&mut self, old: usize, cur_end: usize, new_end: usize) -> Result<(), MremapError> {
+        let _ = (cur_end, new_end);
+        for v in self.vmas.iter_mut() {
+            if v.start == old {
+                v.end = new_end;
+            }
+        }
+        Ok(())
+    }
+
+    /// Shrink the VMA at `old` to end at `new_end`.
+    fn shrink_vma(&mut self, old: usize, new_end: usize) {
+        for v in self.vmas.iter_mut() {
+            if v.start == old && v.end > new_end {
+                v.end = new_end;
+            }
+        }
+        self.merge_adjacent();
     }
 }
 // --- the page-fault entry point -----------------------------------------
