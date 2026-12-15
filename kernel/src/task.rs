@@ -397,12 +397,35 @@ fn user_strings(ptr: usize) -> Result<Vec<Vec<u8>>, isize> {
         if p == 0 {
             return Ok(out);
         }
-        let s = crate::syscall::proc::user_path(p as usize)?;
+        let s = exec_string(p as usize)?;
         total += s.len() + 1 + 8;
         if total > 2 * 1024 * 1024 {
             return Err(E2BIG);
         }
-        out.push(s.into_bytes());
+        out.push(s);
+    }
+}
+
+/// One exec argv/envp string: Linux allows up to MAX_ARG_STRLEN (32 pages);
+/// a longer single string is E2BIG, not ENAMETOOLONG.
+fn exec_string(ptr: usize) -> Result<Vec<u8>, isize> {
+    const MAX_ARG_STRLEN: usize = 32 * 4096;
+    let mut v = Vec::new();
+    let mut i = 0;
+    loop {
+        let mut b = [0u8; 1];
+        let r = crate::uaccess::copy_from_user(b.as_mut_ptr(), ptr + i, 1);
+        if r != 0 {
+            return Err(EFAULT);
+        }
+        if b[0] == 0 {
+            return Ok(v);
+        }
+        v.push(b[0]);
+        i += 1;
+        if i > MAX_ARG_STRLEN {
+            return Err(E2BIG);
+        }
     }
 }
 
