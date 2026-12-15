@@ -357,12 +357,28 @@ pub struct OpenFile {
     pub dir_off: usize,
     /// Set for the two ends of a pipe.
     pub pipe: Option<Rc<RefCell<Pipe>>>,
+    /// For a pipe end: a token whose strong count is how many open
+    /// descriptions refer to this end (the pipe holds a `Weak` to it), so
+    /// the last close of an end is seen without explicit bookkeeping.
+    pub end: Option<Rc<()>>,
 }
 
-/// One end of a pipe: the byte buffer plus how many fds still read it.
+/// A pipe: the byte buffer plus weak handles on its two ends' tokens.
 pub struct Pipe {
     pub buf: Vec<u8>,
-    pub readers: usize,
+    rd: Weak<()>,
+    wr: Weak<()>,
+}
+
+impl Pipe {
+    /// True while some description still holds the read end.
+    pub fn has_readers(&self) -> bool {
+        self.rd.strong_count() > 0
+    }
+    /// True while some description still holds the write end.
+    pub fn has_writers(&self) -> bool {
+        self.wr.strong_count() > 0
+    }
 }
 
 impl OpenFile {
@@ -374,21 +390,26 @@ impl OpenFile {
             flags: self.flags,
             dir_off: self.dir_off,
             pipe: self.pipe.clone(),
+            end: self.end.clone(),
         }
     }
 
     pub fn new(inode: InodeRef, flags: u32) -> Self {
-        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None }
+        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, end: None }
     }
 
-    /// The read end of a fresh pipe.
-    pub fn pipe_read(pipe: Rc<RefCell<Pipe>>, flags: u32) -> Self {
-        OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & O_NONBLOCK), dir_off: 0, pipe: Some(pipe) }
-    }
-
-    /// The write end of a fresh pipe.
-    pub fn pipe_write(pipe: Rc<RefCell<Pipe>>, flags: u32) -> Self {
-        OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & O_NONBLOCK), dir_off: 0, pipe: Some(pipe) }
+    /// The (read, write) ends of a fresh pipe; `flags` may carry O_NONBLOCK
+    /// and O_CLOEXEC.
+    pub fn pipe_pair(flags: u32) -> (OpenFile, OpenFile) {
+        let rd = Rc::new(());
+        let wr = Rc::new(());
+        let pipe = Rc::new(RefCell::new(Pipe { buf: Vec::new(), rd: Rc::downgrade(&rd), wr: Rc::downgrade(&wr) }));
+        let extra = flags & (O_NONBLOCK | O_CLOEXEC);
+        let ino = inode(InodeKind::File, S_IFIFO | 0o600);
+        (
+            OpenFile { inode: ino.clone(), offset: 0, flags: O_RDONLY | extra, dir_off: 0, pipe: Some(pipe.clone()), end: Some(rd) },
+            OpenFile { inode: ino, offset: 0, flags: O_WRONLY | extra, dir_off: 0, pipe: Some(pipe), end: Some(wr) },
+        )
     }
 
     fn writable(&self) -> bool {
@@ -434,10 +455,11 @@ impl ReadFile for OpenFile {
         if let Some(p) = &self.pipe {
             let mut pr = p.borrow_mut();
             if pr.buf.is_empty() {
-                if pr.readers == 0 {
+                if !pr.has_writers() {
                     return Ok(0); // write end closed: EOF
                 }
-                return if self.flags & O_NONBLOCK != 0 { Err(EAGAIN) } else { Ok(0) };
+                // A blocking reader waits (the syscall layer yields and retries).
+                return if self.flags & O_NONBLOCK != 0 { Err(EAGAIN) } else { Err(EBLOCK) };
             }
             let n = core::cmp::min(buf.len(), pr.buf.len());
             buf[..n].copy_from_slice(&pr.buf[..n]);
@@ -471,7 +493,7 @@ impl WriteFile for OpenFile {
         }
         if let Some(p) = &self.pipe {
             let mut pr = p.borrow_mut();
-            if pr.readers == 0 {
+            if !pr.has_readers() {
                 return Err(EPIPE);
             }
             pr.buf.extend_from_slice(buf);
@@ -569,6 +591,16 @@ impl FdTable {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// The child's table after `fork`: every fd refers to the same file.
+    pub fn fork_copy(&self) -> FdTable {
+        FdTable { entries: self.entries.iter().map(|(fd, of)| (*fd, of.clone_of())).collect() }
+    }
+
+    /// Every open fd, lowest first.
+    pub fn fds(&self) -> Vec<u32> {
+        self.entries.keys().copied().collect()
     }
 }
 

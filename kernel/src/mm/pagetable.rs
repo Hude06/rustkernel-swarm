@@ -242,6 +242,37 @@ impl AddressSpace {
         }
     }
 
+    /// The frame and flags of a 4 KiB user page mapped at `virt` (page
+    /// aligned), or `None`. Unlike `translate`, the kernel's own identity
+    /// mappings (no USER bit, or 2 MiB pages) never count.
+    pub fn translate_user(&self, virt: usize) -> Option<(PhysFrame, PageFlags)> {
+        unsafe {
+            let pdpt = find_table(self.pml4.addr(), pml4_index(virt))?;
+            let pd = find_table(pdpt, pdpt_index(virt))?;
+            let entry = read(pd, pd_index(virt));
+            if entry & PRESENT == 0 || entry & PSE != 0 {
+                return None;
+            }
+            let leaf = read((entry & ADDR_MASK) as usize, pt_index(virt));
+            if leaf & PRESENT == 0 || leaf & USER == 0 {
+                return None;
+            }
+            Some((PhysFrame((leaf & ADDR_MASK) as usize), PageFlags(leaf & (WRITE | USER | NO_EXECUTE))))
+        }
+    }
+
+    /// True when this space is the one loaded in CR3.
+    pub fn is_active(&self) -> bool {
+        current_pml4() == self.pml4.addr()
+    }
+
+    /// Drop stale TLB entries after changing this space's mappings.
+    pub fn flush(&self) {
+        if self.is_active() {
+            self.activate();
+        }
+    }
+
     /// Free the page-table frames this space owns (the root PML4 plus every
     /// intermediate table below it). Leaf pages are *not* freed: the copied
     /// kernel mappings point at reserved kernel memory, and frames mapped via

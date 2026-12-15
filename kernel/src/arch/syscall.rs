@@ -42,10 +42,15 @@ global_asm!(
     .global syscall_entry
     .type syscall_entry, @function
 syscall_entry:
-    /* The CPU has already: RIP<-RCX, RFLAGS<-R11 & ~FMASK, RSP<-TSS.RSP0,
-       CS/SS<-STAR. RCX holds the user RIP, R11 the user RFLAGS. Build a
-       uniform frame, call dispatch, restore, and sysret. The six argument
-       registers are pushed so they form a contiguous Args block (a0 lowest). */
+    /* The CPU has already: RIP<-RCX, RFLAGS<-R11 & ~FMASK (IF clear), CS/SS
+       <-STAR. RSP is still the user's: stash it and switch to the running
+       task's kernel stack (one CPU, interrupts off, so a global scratch slot
+       is safe). Then build a SyscallFrame, call dispatch, restore, sysret.
+       The six argument registers are pushed so they form a contiguous Args
+       block (a0 lowest). */
+    mov [rip + {user_rsp}], rsp
+    mov rsp, [rip + {kstack_top}]
+    push qword ptr [rip + {user_rsp}] /* user RSP                 */
     push rax            /* nr                                */
     push rcx            /* user RIP                          */
     push r11            /* user RFLAGS                       */
@@ -62,11 +67,15 @@ syscall_entry:
     push r14
     push r15
     /* offsets from rsp: r15+0 r14+8 r13+16 r12+24 rbx+32 rbp+40,
-       a0+48 a1+56 a2+64 a3+72 a4+80 a5+88, rflags+96 rip+104 nr+112 */
+       a0+48 a1+56 a2+64 a3+72 a4+80 a5+88, rflags+96 rip+104 nr+112 rsp+120 */
     mov rdi, [rsp + 112]   /* nr   */
     lea rsi, [rsp + 48]    /* Args */
+    cld
     call {dispatch}
     mov [rsp + 112], rax   /* return value over the saved nr */
+    .global syscall_return
+syscall_return:
+    /* RSP points at a SyscallFrame (also where a forked child starts). */
     pop r15
     pop r14
     pop r13
@@ -85,14 +94,131 @@ syscall_entry:
     pop r11            /* user RFLAGS */
     pop rcx            /* user RIP    */
     pop rax            /* return value */
+    mov rsp, [rsp]     /* user RSP    */
     sysretq
+
+    /* switch_context(save: *mut usize, next: usize): save the callee-saved
+       registers on this stack, store RSP in *save, load `next` and pop the
+       next task's callee-saved registers; `ret` resumes it. */
+    .global switch_context
+switch_context:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [rdi], rsp
+    mov rsp, rsi
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
     "#,
     dispatch = sym crate::syscall::table::dispatch,
+    user_rsp = sym USER_RSP_SCRATCH,
+    kstack_top = sym KSTACK_TOP,
 );
+
+const BOOT_KSTACK_SIZE: usize = 16 * 1024;
+#[repr(C, align(16))]
+struct BootStack([u8; BOOT_KSTACK_SIZE]);
+static mut BOOT_KSTACK: BootStack = BootStack([0; BOOT_KSTACK_SIZE]);
+
+/// The user RSP between `syscall` and the switch to the kernel stack.
+#[no_mangle]
+static mut USER_RSP_SCRATCH: u64 = 0;
+/// Top of the running task's kernel stack (the syscall entry loads it).
+#[no_mangle]
+static mut KSTACK_TOP: u64 = 0;
+
+/// What the syscall entry saves on the kernel stack, lowest address first.
+/// A forked child starts at `syscall_return` with one of these at its RSP.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SyscallFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub r10: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub rflags: u64,
+    pub rip: u64,
+    pub rax: u64,
+    pub rsp: u64,
+}
+
+pub const FRAME_SIZE: usize = core::mem::size_of::<SyscallFrame>();
+const _: () = assert!(FRAME_SIZE == 128);
+
+/// RFLAGS for a fresh user context: IF plus the always-one bit 1.
+pub const USER_RFLAGS: u64 = RFLAGS_IF | 0x2;
+
+/// Make `top` the kernel stack for the next syscall or ring-3 interrupt.
+pub fn set_kernel_stack(top: usize) {
+    // SAFETY: single CPU; read only by the syscall entry with interrupts off.
+    unsafe { KSTACK_TOP = top as u64 };
+    super::gdt::set_rsp0(top as u64);
+}
+
+/// The syscall frame of the running task: at the top of its kernel stack.
+/// Only meaningful while handling a syscall.
+pub fn current_frame() -> &'static mut SyscallFrame {
+    // SAFETY: inside a syscall the entry stub built exactly this frame just
+    // below KSTACK_TOP, and nothing else aliases it while dispatch runs.
+    unsafe { &mut *((KSTACK_TOP as usize - FRAME_SIZE) as *mut SyscallFrame) }
+}
+
+/// Lay out a new task's kernel stack so that `switch_context` into it lands
+/// in `syscall_return` with `frame` popped into the user registers. Returns
+/// the RSP to hand to `switch_context`. `stack` must be 16-byte aligned at
+/// its end and at least a page.
+pub fn prepare_fork_stack(stack: &mut [u128], frame: &SyscallFrame) -> usize {
+    let top = stack.as_ptr() as usize + stack.len() * 16;
+    assert!(top % 16 == 0 && stack.len() * 16 >= FRAME_SIZE + 64);
+    let fptr = top - FRAME_SIZE;
+    // switch_context pops r15 r14 r13 r12 rbx rbp, then rets.
+    let sp = fptr - 7 * 8;
+    // SAFETY: both writes land inside `stack`, checked above.
+    unsafe {
+        core::ptr::write(fptr as *mut SyscallFrame, *frame);
+        for i in 0..6 {
+            core::ptr::write((sp + i * 8) as *mut u64, 0);
+        }
+        core::ptr::write((sp + 6 * 8) as *mut u64, &raw const syscall_return as u64);
+    }
+    sp
+}
+
+/// Save the running context in `*save` and resume the one at `next`.
+pub fn switch(save: &mut usize, next: usize) {
+    // SAFETY: `next` came from a previous `switch` save or `prepare_fork_stack`.
+    unsafe { switch_context(save as *mut usize, next) }
+}
+
+const IA32_FS_BASE: u32 = 0xc000_0100;
+
+/// Set the user FS base (TLS pointer).
+pub fn set_fs_base(v: u64) {
+    wrmsr(IA32_FS_BASE, v);
+}
 
 extern "C" {
     /// The `syscall` entry stub (address goes into IA32_LSTAR).
     static syscall_entry: u8;
+    /// Where a forked child first runs: pops a SyscallFrame and sysrets.
+    static syscall_return: u8;
+    fn switch_context(save: *mut usize, next: usize);
 }
 
 fn wrmsr(msr: u32, value: u64) {
@@ -120,7 +246,10 @@ pub fn init() {
     wrmsr(IA32_EFER, efer | EFER_SCE | EFER_LMA);
     wrmsr(IA32_STAR, STAR_VALUE);
     wrmsr(IA32_LSTAR, &raw const syscall_entry as u64);
-    wrmsr(IA32_FMASK, RFLAGS_IF);
+    wrmsr(IA32_FMASK, RFLAGS_IF | (1 << 10)); // IF, and DF so `cld` holds
+    // Until the first task exists, syscalls (the ring-3 self-test) use a
+    // static boot stack.
+    set_kernel_stack(&raw const BOOT_KSTACK as usize + BOOT_KSTACK_SIZE);
     // The IDT has no gates for external interrupts yet. Mask both PICs so the
     // ring-3 self-test can run with IF set without a spurious interrupt hitting
     // an empty gate and double-faulting.

@@ -14,6 +14,7 @@ use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS};
 
 pub const BREAKPOINT: u64 = 3;
 pub const DOUBLE_FAULT: u64 = 8;
+pub const PAGE_FAULT: u64 = 14;
 
 global_asm!(
     r#"
@@ -227,6 +228,24 @@ extern "C" fn exception(f: &mut Frame) {
     if f.vector == BREAKPOINT && EXPECT_BREAKPOINT.load(Ordering::SeqCst) {
         BREAKPOINTS.fetch_add(1, Ordering::SeqCst);
         return; // RIP already points past the int3
+    }
+    if f.vector == PAGE_FAULT && crate::mm::vma::handle_page_fault(cr2() as usize, f.error) {
+        return; // demand paging filled the page; retry the instruction
+    }
+    if f.cs & 3 == 3 {
+        // A fault in user mode kills the task with the signal Linux sends.
+        let sig = match f.vector {
+            0 | 16 | 19 => 8, // SIGFPE
+            1 | 3 => 5,       // SIGTRAP
+            6 => 4,           // SIGILL
+            17 => 7,          // SIGBUS
+            _ => 11,          // SIGSEGV
+        };
+        if crate::task::trace_enabled() {
+            crate::println!("rustkernel: pid {} killed by signal {sig}: vector {} rip {:#x} cr2 {:#x} err {:#x}",
+                crate::task::current_pid(), f.vector, f.rip, cr2(), f.error);
+        }
+        crate::task::exit_current(sig as i32);
     }
     // Compact raw report: vec rip cs ss rsp cr2.
     crate::serial::write_bytes(b"EXC ");

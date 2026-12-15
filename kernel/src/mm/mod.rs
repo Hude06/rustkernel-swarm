@@ -28,7 +28,18 @@ pub fn init(start_info_paddr: u64, info: &BootInfo) {
     unsafe {
         frame::frames().init(info, &regions[..n]);
     }
+    // The kernel reaches physical memory through the identity map, which user
+    // address spaces share. Non-PIE programs (and the program break above
+    // them) live at fixed low addresses, where a user page hides the
+    // identity mapping of the same address. Never hand out frames there, so
+    // the kernel never needs memory a user mapping can shadow.
+    frame::frames().reserve(USER_LOW_START, USER_LOW_END);
 }
+
+/// The low user window: non-PIE images (0x40_0000) and the program break.
+/// Physical frames in it are never allocated (see `init`).
+pub const USER_LOW_START: usize = 0x0040_0000;
+pub const USER_LOW_END: usize = 0x0400_0000;
 
 /// Exercise the frame allocator, the heap and a fresh user address space,
 /// printing one line per check. Returns the number of checks that passed.

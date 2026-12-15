@@ -135,6 +135,16 @@ pub(super) fn init() {
     }
 }
 
+/// Point TSS.rsp0 (the stack the CPU loads on an interrupt or exception
+/// from ring 3) at `top`, the running task's kernel stack.
+pub fn set_rsp0(top: u64) {
+    // SAFETY: single CPU; the TSS is a static the CPU reads only on a ring change.
+    unsafe {
+        let tss = &raw mut TSS;
+        (*tss).rsp[0] = top;
+    }
+}
+
 /// The task register (selector of the loaded TSS).
 pub fn task_register() -> u16 {
     let tr: u16;

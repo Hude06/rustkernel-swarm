@@ -87,3 +87,7 @@ pub const EDQUOT: isize = 122;
 pub const ECANCELED: isize = 125;
 pub const EOWNERDEAD: isize = 130;
 pub const ENOTRECOVERABLE: isize = 131;
+
+/// Kernel-internal: the operation would block; the syscall layer yields to
+/// other tasks and retries. Never returned to user space.
+pub const EBLOCK: isize = 4096 + 1;
