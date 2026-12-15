@@ -73,24 +73,30 @@ fn vfs_resolve(
 }
 
 /// Build a 144-byte x86-64 struct stat.
-fn build_stat(inode: &crate::fs::vfs::InodeRef, nofollow: bool) -> alloc::vec::Vec<u8> {
+pub fn build_stat(inode: &crate::fs::vfs::InodeRef, nofollow: bool) -> alloc::vec::Vec<u8> {
     let c = inode.borrow();
     let mut mode = c.mode;
-    let mut size = c.data.len() as i64;
-    let mut nlink = 1u64;
+    let mut size = c.size.unwrap_or(c.data.len());
+    let mut nlink = c.nlink;
     if matches!(c.kind, InodeKind::Dir) {
-        nlink = 2 + c.children.values().filter(|ch| matches!(ch.borrow().kind, InodeKind::Dir)).count() as u64;
+        nlink = 2 + c.children.values().filter(|ch| matches!(ch.borrow().kind, InodeKind::Dir)).count();
     }
     if nofollow && matches!(c.kind, InodeKind::Link) {
         mode = S_IFLNK | 0o777;
-        size = c.data.len() as i64;
+        size = c.data.len();
     }
     let mut st = vec![0u8; 144];
-    // st_nlink @16, st_mode @24, st_uid @28, st_gid @32, st_size @48.
+    // st_nlink @16, st_mode @24, st_uid @28, st_gid @32, st_rdev @40, st_size @48.
     st[16..24].copy_from_slice(&nlink.to_le_bytes());
     st[24..28].copy_from_slice(&(mode as u32).to_le_bytes());
     st[28..32].copy_from_slice(&c.uid.to_le_bytes());
     st[32..36].copy_from_slice(&c.gid.to_le_bytes());
+    if let InodeKind::Chr(dev) = c.kind {
+        let (maj, min) = dev.dev();
+        let rdev = ((maj as u64) << 8) | (min as u64);
+        st[40..48].copy_from_slice(&rdev.to_le_bytes());
+    }
+    let size = c.size.unwrap_or(size as usize) as i64;
     st[48..56].copy_from_slice(&size.to_le_bytes());
     // st_atim @72, st_mtim @88 (each {sec i64, nsec u64}).
     st[72..80].copy_from_slice(&c.atime.0.to_le_bytes());

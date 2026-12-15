@@ -8,6 +8,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use crate::mm::pagetable::AddressSpace;
 use crate::signal::SigState;
 
@@ -53,6 +54,8 @@ pub struct Proc {
     pub keepcaps: bool,
     /// User and group ids.
     pub cred: Cred,
+    /// Supplementary group ids (setgroups/getgroups); empty, as pid 1 starts.
+    pub groups: Vec<u32>,
 }
 
 /// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
@@ -149,6 +152,7 @@ pub fn init(aspace: AddressSpace, brk: usize) {
         pdeathsig: 0,
         keepcaps: false,
         cred: Cred::default(),
+        groups: Vec::new(),
     }));
     // SAFETY: single-threaded; installed once by `run_init` before user mode.
     unsafe { PROC = Some(p) };
