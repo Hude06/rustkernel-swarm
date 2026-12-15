@@ -532,6 +532,65 @@ pub fn rename(root: &InodeRef, oldpath: &str, newpath: &str) -> Result<(), isize
     new_parent.borrow_mut().children.insert(new_name, child);
     Ok(())
 }
+
+/// renameat2 flags (linux/fs.h).
+pub const RENAME_NOREPLACE: u64 = 1;
+pub const RENAME_EXCHANGE: u64 = 2;
+pub const RENAME_WHITEOUT: u64 = 4;
+
+/// renameat2(2): `rename` plus flags. NOREPLACE fails with EEXIST if the
+/// target exists; EXCHANGE swaps the two entries; WHITEOUT leaves a char
+/// device (0:0) at the target and removes the source. Unknown flags are
+/// EINVAL.
+pub fn rename2(
+    root: &InodeRef,
+    oldpath: &str,
+    newpath: &str,
+    flags: u64,
+) -> Result<(), isize> {
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
+        return Err(EINVAL);
+    }
+    let old_name = components(oldpath).last().ok_or(ENOENT)?.to_string();
+    let old_parent = parent_of(root, oldpath).ok_or(ENOENT)?;
+    if !matches!(old_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let child = old_parent
+        .borrow()
+        .children
+        .get(&old_name)
+        .cloned()
+        .ok_or(ENOENT)?;
+    let new_name = components(newpath).last().ok_or(ENOENT)?.to_string();
+    let new_parent = parent_of(root, newpath).ok_or(ENOENT)?;
+    if !matches!(new_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let existing = new_parent.borrow().children.get(&new_name).cloned();
+
+    if flags & RENAME_NOREPLACE != 0 && existing.is_some() {
+        return Err(EEXIST);
+    }
+    if flags & RENAME_EXCHANGE != 0 {
+        let ex = existing.ok_or(ENOENT)?;
+        // Swap the two entries, handling the same-directory case (where a
+        // naive insert would overwrite one side with itself).
+        let tmp = child.clone();
+        old_parent.borrow_mut().children.insert(old_name, ex);
+        new_parent.borrow_mut().children.insert(new_name, tmp);
+        return Ok(());
+    }
+    if flags & RENAME_WHITEOUT != 0 {
+        // Move the source onto the target, then leave a whiteout (char 0:0)
+        // at the source — the overlayfs rename-whiteout behaviour.
+        let wo = inode(InodeKind::Chr(CharDev::Raw(0, 0)), S_IFCHR);
+        new_parent.borrow_mut().children.insert(new_name, child);
+        old_parent.borrow_mut().children.insert(old_name, wo);
+        return Ok(());
+    }
+    rename(root, oldpath, newpath)
+}
 /// Where a `seek` starts from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SeekFrom {
