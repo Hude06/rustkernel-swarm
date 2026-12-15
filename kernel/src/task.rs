@@ -207,7 +207,7 @@ pub const SIGCHLD: u64 = 17;
 /// eagerly (CLONE_VM is treated as a copy too: vfork children only exec or
 /// exit, so they cannot tell). Returns the child's pid to the parent; the
 /// child returns 0 from the same syscall.
-pub fn fork(flags: u64, newsp: usize, ptid: usize, ctid: usize, tls: u64) -> isize {
+pub fn fork(flags: u64, newsp: usize, ptid: usize, ctid: usize, tls: u64, exit_signal: u64) -> isize {
     if flags & CLONE_THREAD != 0 {
         return -EINVAL; // threads come later
     }
@@ -238,7 +238,7 @@ pub fn fork(flags: u64, newsp: usize, ptid: usize, ctid: usize, tls: u64) -> isi
         files,
         exe: parent.exe.clone(),
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
-        exit_signal: (flags & 0xff) as i32,
+        exit_signal: exit_signal as i32,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);

@@ -40,5 +40,6 @@ pub fn call(args: &Args) -> isize {
         // No signal: the reference leaves no waitable child behind.
         return DETACHED_PID;
     }
-    crate::task::fork(flags, 0, 0, 0, 0)
+    // clone3(2) carries the exit signal in its own field, not in flags.
+    crate::task::fork(flags, 0, 0, 0, 0, exit_signal)
 }

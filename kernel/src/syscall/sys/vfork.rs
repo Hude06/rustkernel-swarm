@@ -6,5 +6,5 @@ use crate::syscall::Args;
 use crate::task::{CLONE_VFORK, CLONE_VM, SIGCHLD};
 
 pub fn call(_args: &Args) -> isize {
-    crate::task::fork(CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0)
+    crate::task::fork(CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0, SIGCHLD)
 }
