@@ -244,6 +244,7 @@ pub mod vserver;
 pub mod mbind;
 pub mod set_mempolicy;
 pub mod get_mempolicy;
+pub mod mq_common;
 pub mod mq_open;
 pub mod mq_unlink;
 pub mod mq_timedsend;

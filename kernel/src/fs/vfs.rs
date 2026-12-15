@@ -639,6 +639,10 @@ pub struct OpenFile {
     pub ev: Option<Rc<RefCell<EventSrc>>>,
     /// Set for epoll fds: the list of watched fds and their events.
     pub ep: Option<Rc<RefCell<Epoll>>>,
+    /// Set for pidfds (pidfd_open): the pid the fd refers to.
+    pub pidfd: Option<i32>,
+    /// Set for POSIX message queue fds (mq_open): the registry index.
+    pub mq: Option<usize>,
     /// This description's flock state: 0 = unlocked, else the lock type
     /// (LOCK_SH 1 or LOCK_EX 2). flock is per open file description.
     pub flock: u32,
@@ -696,8 +700,8 @@ impl Pipe {
         let r = Rc::new(());
         let w = Rc::new(());
         let pipe = Rc::new(RefCell::new(Pipe { buf: Vec::new(), read_end: Rc::downgrade(&r), write_end: Rc::downgrade(&w) }));
-        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r), ev: None, ep: None, flock: 0 };
-        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w), ev: None, ep: None, flock: 0 };
+        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r), ev: None, ep: None, pidfd: None, mq: None, flock: 0 };
+        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w), ev: None, ep: None, pidfd: None, mq: None, flock: 0 };
         (rf, wf)
     }
     /// Fds open on the read end.
@@ -722,12 +726,14 @@ impl OpenFile {
             pipe_end: self.pipe_end.clone(),
             ev: self.ev.clone(),
             ep: self.ep.clone(),
+            pidfd: self.pidfd,
+            mq: self.mq,
             flock: self.flock,
         }
     }
 
     pub fn new(inode: InodeRef, flags: u32) -> Self {
-        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None, ep: None, flock: 0 }
+        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None, ep: None, pidfd: None, mq: None, flock: 0 }
     }
 
     /// An event-source fd (eventfd and friends), readable and writable.
@@ -741,6 +747,8 @@ impl OpenFile {
             pipe_end: None,
             ev: Some(Rc::new(RefCell::new(EventSrc { kind, counter, sem, mask, next_wd: 1, wds: alloc::vec::Vec::new() }))),
             ep: None,
+            pidfd: None,
+            mq: None,
             flock: 0,
         }
     }
@@ -756,6 +764,8 @@ impl OpenFile {
             pipe_end: None,
             ev: None,
             ep: Some(Rc::new(RefCell::new(Epoll { items: alloc::vec::Vec::new() }))),
+            pidfd: None,
+            mq: None,
             flock: 0,
         }
     }
