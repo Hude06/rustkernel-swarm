@@ -968,19 +968,27 @@ impl ReadFile for OpenFile {
             }
             loop {
                 {
+                    // SAFETY: the timer can preempt this task mid-borrow; the
+                    // pipe RefCell is shared, so the borrow is made
+                    // non-preemptible to keep the other end from re-borrowing.
+                    unsafe { core::arch::asm!("cli", options(nomem, preserves_flags)) };
                     let mut pr = p.borrow_mut();
                     if !pr.buf.is_empty() {
                         let n = core::cmp::min(buf.len(), pr.buf.len());
                         buf[..n].copy_from_slice(&pr.buf[..n]);
                         pr.buf.drain(..n);
+                        unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
                         return Ok(n);
                     }
                     if pr.writers() == 0 {
+                        unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
                         return Ok(0); // every write end closed: EOF
                     }
                     if self.flags & O_NONBLOCK != 0 {
+                        unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
                         return Err(EAGAIN);
                     }
+                    unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
                 }
                 // A ready signal ends the wait (EINTR; SA_RESTART is handled
                 // by the read syscall).
@@ -1064,11 +1072,14 @@ impl WriteFile for OpenFile {
             let mut done = 0;
             loop {
                 {
+                    // SAFETY: non-preemptible borrow, as in the read path.
+                    unsafe { core::arch::asm!("cli", options(nomem, preserves_flags)) };
                     let mut pr = p.borrow_mut();
                     if pr.readers() == 0 {
                         // SIGPIPE to the writer (default: terminate); the
                         // delivery happens on the way back to user mode.
                         crate::signal::deliver::send(crate::task::current_pid(), 13, crate::signal::deliver::SI_KERNEL, None).ok();
+                        unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
                         return if done > 0 { Ok(done) } else { Err(EPIPE) };
                     }
                     let room = PIPE_CAPACITY.saturating_sub(pr.buf.len());
@@ -1076,11 +1087,14 @@ impl WriteFile for OpenFile {
                     pr.buf.extend_from_slice(&buf[done..done + n]);
                     done += n;
                     if done == buf.len() {
+                        unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
                         return Ok(done);
                     }
                     if self.flags & O_NONBLOCK != 0 {
+                        unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
                         return if done > 0 { Ok(done) } else { Err(EAGAIN) };
                     }
+                    unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
                 }
                 // A ready signal ends the wait (EINTR; SA_RESTART is handled
                 // by the write syscall).
