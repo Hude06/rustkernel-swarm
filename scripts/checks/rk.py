@@ -87,6 +87,18 @@ def build_program(src, defines=()):
     return out
 
 
+def build_glibc_program(src, static=True, defines=()):
+    """A glibc program from ref/programs/<src>.c (phase-2 milestones: real libc)."""
+    out = TMP / (pathlib.Path(src).stem + ".glibc.elf")
+    cmd = [cc(), "-O1", "-w"]
+    if static:
+        cmd.append("-static")
+    cmd += [f"-D{d}" for d in defines]
+    cmd += ["-o", str(out), str(ROOT / "ref" / "programs" / src)]
+    subprocess.run(cmd, check=True)
+    return out
+
+
 def build_kernel():
     """cargo build --release --offline. Returns (ELF path, None) or (None, error text)."""
     env = dict(os.environ)
@@ -376,6 +388,26 @@ def run_init():
 
 BUSYBOX_APPLETS = ["sh", "cat", "echo", "grep", "head", "ls", "mkdir", "printf", "sed", "seq", "sort", "touch", "tr",
                    "wc"]
+
+
+@milestone
+def signals():
+    """A seeded glibc-static program exercises signal delivery; output must equal Linux's."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    init = build_glibc_program("signals.c", defines=(f"SEED={seed}",))
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    ref = qemu("ref", initramfs(init), 120)
+    cand = qemu("cand", initramfs(init), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@sig\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(ran(rb, "depth_max="), "Linux ran the signal tests (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "signal output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
 @milestone
