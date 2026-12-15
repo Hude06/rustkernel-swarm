@@ -17,13 +17,20 @@ pub fn call(args: &Args) -> isize {
         return -EFAULT;
     }
     let version = u32::from_ne_bytes(h);
-    if !VERSIONS.contains(&version) {
-        return -EINVAL;
+    // The reference writes the current version and (zero) capability sets back
+    // into the caller's buffers — even when it then rejects the input version —
+    // so a following capset sees a valid version word.
+    let out_ver = 0x20080522u32.to_ne_bytes();
+    if uaccess::copy_to_user(hdr, out_ver.as_ptr(), 4) != 0 {
+        return -EFAULT;
     }
-    let _ = proc::with(|_| ());
     let mut d = [0u8; 16];
     if uaccess::copy_to_user(data, d.as_ptr(), 16) != 0 {
         return -EFAULT;
     }
+    if !VERSIONS.contains(&version) {
+        return -EINVAL;
+    }
+    let _ = proc::with(|_| ());
     0
 }
