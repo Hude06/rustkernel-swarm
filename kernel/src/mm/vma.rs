@@ -512,9 +512,14 @@ impl VmaSpace {
         self.space.translate(va & !(FRAME_SIZE - 1)).map(|f| PhysFrame(f.addr() & !(FRAME_SIZE - 1)))
     }
 
-    /// A zeroed frame mapped at `va` with `vma`'s flags; an existing mapping is kept.
-    fn populate(&mut self, va: usize, flags: PageFlags) -> bool {
-        if self.frame_at(va).is_some() {
+    /// A zeroed frame mapped at `va` with `vma`'s flags. With `force`, always
+    /// allocate a fresh zeroed frame (the ELF loader needs this: its segments
+    /// live at 0x40_0000, which the identity map in PML4[0] already covers, so
+    /// keeping the existing mapping would leave .bss/.data aliasing whatever
+    /// physical memory happens to be there instead of zeroed). Without
+    /// `force`, an existing mapping is kept (demand paging).
+    fn populate(&mut self, va: usize, flags: PageFlags, force: bool) -> bool {
+        if !force && self.frame_at(va).is_some() {
             return true;
         }
         let Some(f) = alloc_frame() else { return false };
@@ -547,7 +552,7 @@ impl VmaSpace {
         let mut a = addr;
         while a < addr + len {
             let f = self.find(a).map(|v| v.page_flags()).unwrap_or(flags);
-            if !self.populate(a, f) {
+            if !self.populate(a, f, true) {
                 return Err(VmaError::OutOfFrames);
             }
             if let Some(fr) = self.frame_at(a) {
@@ -567,7 +572,7 @@ impl VmaSpace {
             let a = va + done;
             let page = a & !(FRAME_SIZE - 1);
             let Some(flags) = self.find(page).map(|v| v.page_flags()) else { return false };
-            if !self.populate(page, flags) {
+            if !self.populate(page, flags, false) {
                 return false;
             }
             let Some(f) = self.frame_at(page) else { return false };

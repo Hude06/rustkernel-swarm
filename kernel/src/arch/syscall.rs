@@ -185,7 +185,12 @@ extern "C" {
 /// Point `syscall_entry` and the TSS at a task's kernel stack top.
 pub fn set_kernel_stack(top: usize) {
     // SAFETY: single CPU, interrupts off in the kernel; plain stores.
-    unsafe { KSTACK_TOP = top };
+    unsafe {
+        KSTACK_TOP = top;
+        // The syscall entry asm reads SYSCALL_KSTACK_TOP to park its frame; it
+        // must be the running task's stack top, matching KSTACK_TOP/user_frame.
+        SYSCALL_KSTACK_TOP = top as u64;
+    };
     super::gdt::set_rsp0(top as u64);
 }
 
