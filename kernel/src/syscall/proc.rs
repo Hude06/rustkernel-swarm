@@ -118,3 +118,29 @@ pub fn arg(i: usize, args: &Args) -> usize {
         _ => args.a5,
     }
 }
+/// Look `path` up relative to `dirfd` (AT_FDCWD = the cwd), following a final symlink unless
+/// `nofollow`. An empty path -> ENOENT. Absolute paths ignore `dirfd`; a relative path with a
+/// bad `dirfd` -> EBADF.
+pub fn lookup(p: &Proc, dirfd: i64, path: &str, nofollow: bool) -> Result<InodeRef, isize> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    if path.starts_with('/') {
+        return vfs::resolve_noFollow(&p.root, path, nofollow);
+    }
+    if dirfd != AT_FDCWD {
+        let of = p.fds.get(fd_of(p, dirfd)? as u32).unwrap();
+        if !matches!(of.inode.borrow().kind, vfs::InodeKind::Dir) {
+            return Err(ENOTDIR);
+        }
+        // Directories carry no path back to the root, so resolve the walk from the dirfd's
+        // inode as if it were the root of the lookup.
+        return vfs::resolve_noFollow(&of.inode, path, nofollow);
+    }
+    let mut full = p.cwd.clone();
+    if !full.ends_with('/') {
+        full.push('/');
+    }
+    full.push_str(path);
+    vfs::resolve_noFollow(&p.root, &full, nofollow)
+}
