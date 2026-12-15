@@ -7,10 +7,11 @@ use crate::syscall::{errno::*, proc, Args};
 const VALID_FLAGS: u32 = O_CREAT | O_EXCL | O_TRUNC | 0o1 | 0o2 | 0o4000 | 0o2000 | 0o2000000 | 0o200000 | O_NOFOLLOW;
 
 pub fn call(args: &Args) -> isize {
-    let dirfd = args.a0 as i64;
-    let path_ptr = args.a1;
-    let flags = args.a2 as u32;
-    let mode = args.a3 as u32;
+    call_at(args.a0 as i64, args.a1, args.a2 as u32, args.a3 as u32)
+}
+
+/// openat with explicit dirfd/flags/mode; used by creat(2).
+pub fn call_at(dirfd: i64, path_ptr: usize, flags: u32, mode: u32) -> isize {
     if flags & !VALID_FLAGS != 0 {
         return -EINVAL;
     }

@@ -1,8 +1,9 @@
-//! pkey_free(2), x86-64 syscall 331. Linux: https://man7.org/linux/man-pages/man2/pkey_free.2.html
-//! Stub: returns -ENOSYS. Its parity item is `pkey_free` (ref/sysfuzz/gen/pkey_free.c, if listed).
+//! pkey_free(2), x86-64 syscall 331. Linux: https://man7.org/linux/man-pages/man3/pkey_mprotect.3pkey.html
+//!
+//! Releases a protection key; an unallocated key is EINVAL.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    super::pkey_alloc::free_key(args.a0 as usize)
 }
