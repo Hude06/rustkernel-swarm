@@ -16,12 +16,14 @@ mod exec;
 mod fs;
 mod ipc;
 mod mm;
+mod pci;
 mod proc;
 mod serial;
 mod signal;
 mod syscall;
 mod task;
 mod uaccess;
+mod virtio;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -57,6 +59,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
                 None => println!("rustkernel: no initrd"),
             }
             mm::init(start_info, &info);
+            // The virtio-blk disk, if one is attached (milestone virtio-blk-ext2).
+            if let Some(sectors) = virtio::init() {
+                println!("rustkernel: virtio-blk disk, {} sectors", sectors);
+            }
             let passed = mm::selftest();
             println!(
                 "rustkernel: mm self-test {passed}/3 {}",

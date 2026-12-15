@@ -40,6 +40,7 @@ pub fn unlink(dirfd: i64, path_ptr: usize) -> Result<(), isize> {
             return Err(ENOTDIR);
         }
         parent.borrow_mut().children.remove(&name);
+        vfs::ext2_dir_rem(&parent, name.len());
         Ok(())
     })
 }
@@ -67,6 +68,7 @@ pub fn rmdir(dirfd: i64, path_ptr: usize) -> Result<(), isize> {
             }
         }
         parent.borrow_mut().children.remove(&name);
+        vfs::ext2_dir_rem(&parent, name.len());
         Ok(())
     })
 }

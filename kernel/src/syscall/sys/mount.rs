@@ -1,12 +1,13 @@
 //! mount(2), x86-64 syscall 165. Linux: https://man7.org/linux/man-pages/man2/mount.2.html
 //!
-//! Supports the two pseudo-filesystems the procfs milestone mounts: `proc`
-//! and `sysfs`. A mount records the target path and the generated root inode
-//! in the VFS mount table; the path walk then serves that subtree. Other
-//! filesystem types are not supported yet (-EINVAL), and a NULL pointer is
-//! -EFAULT.
+//! Supports the pseudo-filesystems the procfs milestone mounts (`proc`,
+//! `sysfs`) and block-device ext2/ext4 mounts: `mount("/dev/vda", "/mnt",
+//! "ext4", ...)` resolves the source to a block-device inode and hands the
+//! virtio disk to `fs::ext2`, which mounts the image and records the tree in
+//! the VFS mount table. A NULL pointer is -EFAULT; anything else unsupported
+//! is -EINVAL.
 
-use crate::fs::{procfs, vfs};
+use crate::fs::{ext2, procfs, vfs};
 use crate::syscall::errno::*;
 use crate::syscall::Args;
 use crate::uaccess;
@@ -39,6 +40,22 @@ pub fn call(args: &Args) -> isize {
     let root = match fst.as_str() {
         "proc" => procfs::build_procfs(),
         "sysfs" => procfs::build_sysfs(),
+        "ext4" | "ext2" | "ext3" => {
+            // The source must be a block-device node; the one virtio disk is
+            // the only block device this kernel knows.
+            let dev = match crate::syscall::proc::with(|p| vfs::resolve(&p.root, &src)) {
+                Some(i) => i,
+                None => return -ENOENT,
+            };
+            match dev.borrow().kind {
+                vfs::InodeKind::Blk(_, _) => {}
+                _ => return -ENOTBLK,
+            }
+            match ext2::mount() {
+                Some(r) => r,
+                None => return -EINVAL,
+            }
+        }
         _ => return -EINVAL,
     };
     let _ = src;

@@ -129,6 +129,12 @@ pub struct Inode {
     pub size: Option<usize>,
     /// For generated pseudo-filesystem inodes (/proc, /sys): what to produce.
     pub gen: Option<ProcGen>,
+    /// true when this inode belongs to a mounted ext2 filesystem.
+    pub ext2: bool,
+    /// ext2 inode number (0 = not yet assigned; assigned at sync time).
+    pub ext2_ino: u32,
+    /// Free bytes left in the last dirent of an ext2 directory.
+    pub ext2_pad: usize,
 }
 
 pub type InodeRef = Rc<RefCell<Inode>>;
@@ -151,6 +157,51 @@ pub fn add_mount(mntpoint: &str, fstype: &str, root: InodeRef) {
         MOUNTS.retain(|m| m.mntpoint != mntpoint);
         MOUNTS.push(Mount { mntpoint: mntpoint.to_string(), fstype: fstype.to_string(), root });
     }
+}
+
+/// Remove the mount at `mntpoint`, if any. Returns true when one was there.
+pub fn remove_mount(mntpoint: &str) -> bool {
+    // SAFETY: single CPU.
+    unsafe {
+        let n = MOUNTS.len();
+        MOUNTS.retain(|m| m.mntpoint != mntpoint);
+        MOUNTS.len() != n
+    }
+}
+
+#[inline]
+fn align4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+/// ext4 directory-size bookkeeping: an entry whose name is `name_len` bytes
+/// long was added to `parent`. ext4 first consumes the padding left in the
+/// last dirent, then grows the used size.
+pub fn ext2_dir_add(parent: &InodeRef, name_len: usize) {
+    let rec = align4(8 + name_len);
+    let mut p = parent.borrow_mut();
+    if !p.ext2 {
+        return;
+    }
+    let cur = p.size.unwrap_or(0);
+    if p.ext2_pad >= rec {
+        p.size = Some(cur - p.ext2_pad + rec);
+        p.ext2_pad -= rec;
+    } else {
+        p.size = Some(cur + rec);
+        p.ext2_pad = 0;
+    }
+}
+
+/// ext4 directory-size bookkeeping: an entry whose name is `name_len` bytes
+/// long was removed from `parent`. ext4 does not re-pad the hole.
+pub fn ext2_dir_rem(parent: &InodeRef, name_len: usize) {
+    let rec = align4(8 + name_len);
+    let mut p = parent.borrow_mut();
+    if !p.ext2 {
+        return;
+    }
+    p.size = Some(p.size.unwrap_or(0).saturating_sub(rec));
 }
 
 /// The root inode mounted exactly at `path`, if any.
@@ -177,6 +228,9 @@ pub fn inode(kind: InodeKind, mode: u32) -> InodeRef {
         nlink: 1,
         size: None,
         gen: None,
+        ext2: false,
+        ext2_ino: 0,
+        ext2_pad: 0,
     }))
 }
 
@@ -395,6 +449,7 @@ pub fn create_follow(root: &InodeRef, path: &str, mode: u32, excl: bool) -> Resu
             None => {
                 let f = inode(InodeKind::File, S_IFREG | (mode & 0o7777));
                 parent.borrow_mut().children.insert(name, f.clone());
+                ext2_dir_add(&parent, name.len());
                 return Ok(f);
             }
             Some(c) if matches!(c.borrow().kind, InodeKind::Link) => {
@@ -486,7 +541,17 @@ pub fn mkdir(root: &InodeRef, path: &str) -> Result<(), isize> {
             Some(c) => c,
             None => {
                 let d = inode(InodeKind::Dir, S_IFDIR | 0o755);
+                {
+                    let mut dn = d.borrow_mut();
+                    let par = cur.borrow();
+                    dn.ext2 = par.ext2;
+                    if par.ext2 {
+                        dn.size = Some(1024);
+                        dn.ext2_pad = 1024 - 24;
+                    }
+                }
                 cur.borrow_mut().children.insert(comp.to_string(), d.clone());
+                ext2_dir_add(&cur, comp.len());
                 d
             }
         };
@@ -510,6 +575,7 @@ pub fn create(root: &InodeRef, path: &str, mode: u32) -> Result<InodeRef, isize>
     }
     let f = inode(InodeKind::File, S_IFREG | (mode & 0o7777));
     parent.borrow_mut().children.insert(name, f.clone());
+    ext2_dir_add(&parent, name.len());
     Ok(f)
 }
 
@@ -527,6 +593,7 @@ pub fn symlink(root: &InodeRef, path: &str, target: &str) -> Result<(), isize> {
     let l = inode(InodeKind::Link, S_IFLNK | 0o777);
     l.borrow_mut().data = target.as_bytes().to_vec();
     parent.borrow_mut().children.insert(name, l);
+    ext2_dir_add(&parent, name.len());
     Ok(())
 }
 
@@ -542,6 +609,7 @@ pub fn unlink(root: &InodeRef, path: &str) -> Result<(), isize> {
         return Err(EISDIR);
     }
     parent.borrow_mut().children.remove(&name);
+    ext2_dir_rem(&parent, name.len());
     let mut c = child.borrow_mut();
     if c.nlink > 1 {
         c.nlink -= 1;
@@ -581,6 +649,7 @@ pub fn link_at(root: &InodeRef, oldpath: &str, newpath: &str, follow: bool) -> R
         target
     };
     new_parent.borrow_mut().children.insert(new_name, inode.clone());
+    ext2_dir_add(&new_parent, new_name.len());
     let mut c = inode.borrow_mut();
     c.nlink += 1;
     Ok(())
@@ -618,9 +687,12 @@ pub fn rename(root: &InodeRef, oldpath: &str, newpath: &str) -> Result<(), isize
             return Err(ENOTDIR);
         }
         new_parent.borrow_mut().children.remove(&new_name);
+        ext2_dir_rem(&new_parent, new_name.len());
     }
     old_parent.borrow_mut().children.remove(&old_name);
+    ext2_dir_rem(&old_parent, old_name.len());
     new_parent.borrow_mut().children.insert(new_name, child);
+    ext2_dir_add(&new_parent, new_name.len());
     Ok(())
 }
 
