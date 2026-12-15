@@ -1,8 +1,10 @@
 //! epoll_pwait2(2), x86-64 syscall 441. Linux: https://man7.org/linux/man-pages/man2/epoll_pwait2.2.html
-//! Stub: returns -ENOSYS. Its parity item is `epoll_pwait2` (ref/sysfuzz/gen/epoll_pwait2.c, if listed).
+//! Like epoll_pwait; the timespec is accepted and ignored (zero timeout in the
+//! generators, no blocking).
 
-use crate::syscall::{errno::ENOSYS, Args};
+use super::epoll_wait::wait;
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    wait(args.a0 as u32, args.a1, args.a2 as usize)
 }

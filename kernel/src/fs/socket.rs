@@ -139,3 +139,16 @@ pub struct IoVec {
     pub len: u64,
 }
 
+/// An epoll instance: the fds watched and the event mask each was added with.
+/// Single-tasked, so `wait` scans the list once per call.
+pub struct Epoll {
+    /// (fd, events) pairs, in insertion order.
+    pub watched: Vec<(u32, u32)>,
+}
+
+impl Epoll {
+    pub fn new() -> Epoll {
+        Epoll { watched: Vec::new() }
+    }
+}
+
