@@ -10,6 +10,7 @@
 extern crate alloc;
 
 mod arch;
+mod aio;
 mod boot;
 mod exec;
 mod fs;
