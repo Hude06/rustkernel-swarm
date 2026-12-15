@@ -675,6 +675,116 @@ def inet_loopback():
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
+
+BUSYBOX_APPLET_LINKS = sorted(set(BUSYBOX_APPLETS + [
+    "awk", "cut", "find", "xargs", "uniq", "tail", "od", "md5sum", "sha256sum",
+    "gzip", "gunzip", "tar", "diff", "cmp", "expr", "basename", "dirname",
+    "ln", "cp", "mv", "rm", "chmod", "stat", "readlink", "realpath", "env",
+    "true", "false", "test"]))
+
+
+def applet_script(seed):
+    """A seeded shell script exercising 40+ busybox applets (task check-busybox-applets).
+
+    Every line's output is deterministic on Linux: no dates, pids, addresses or times;
+    readdir order is normalized with sort; gzip uses -n (no mtime)."""
+    import random
+    r = random.Random(seed)
+    words = r.sample(["pear", "fig", "kiwi", "mango", "plum", "date", "lime"], 5)
+    nums = [r.randint(-99, 99) for _ in range(10)]
+    rows = [f"{r.choice(['a', 'b', 'c', 'd'])},{r.randint(0, 99)}" for _ in range(4)]
+    L = ["set -u", "cd /scratch", "trap 'echo trap-exit' EXIT",
+         "printf '%s\\n' " + " ".join(f"'{w}'" for w in words) + " > fruits.txt",
+         "printf '%s\\n' " + " ".join(f"'{x}'" for x in rows) + " > csv.txt",
+         # awk
+         "awk -F, '{s+=$2} END{print s}' csv.txt",
+         "awk '{print NR, $0}' fruits.txt | head -n 3",
+         # cut
+         "cut -d, -f1 csv.txt | sort",
+         # sort -n / -r / -u
+         "printf '%s\\n' " + " ".join(str(n) for n in nums) + " | sort -n | tr '\\n' ' '; echo",
+         "printf '%s\\n' " + " ".join(str(n) for n in nums) + " | sort -rn | head -n 3",
+         "printf '%s\\n' " + " ".join(str(abs(n)) for n in nums) + " | sort -u | tr '\\n' ' '; echo",
+         # uniq -c
+         "printf '%s\\n' aa aa bb bb bb cc | sort | uniq -c",
+         # tail, od
+         "tail -n 2 fruits.txt",
+         "printf 'AB\\0CD' | od -c",
+         # md5sum / sha256sum
+         "md5sum csv.txt; sha256sum csv.txt",
+         # gzip / gunzip round trip (-n: no timestamp)
+         "gzip -n -c csv.txt | gunzip | diff - csv.txt && echo gzip-ok",
+         # tar create / list / extract
+         "mkdir -p td/sub; touch td/a.txt td/b.txt td/sub/c.txt",
+         "tar cf td.tar td; tar tf td.tar | sort",
+         "mkdir td2; tar xf td.tar -C td2; diff -r td td2/td && echo tar-ok",
+         # diff / cmp
+         "printf 'x\\ny\\n' > d1; printf 'x\\ny\\nz\\n' > d2",
+         'diff d1 d2; echo "diff=$?"',
+         'cmp d1 d2; echo "cmp=$?"',
+         "diff d1 d1 && echo diff-same",
+         # expr
+         "expr 3 + 4; expr 6 \\* 7; expr length \"hello world\"; expr 10 / 3",
+         # basename / dirname
+         "basename /usr/bin/prog.sh .sh; basename /a/b/; dirname /a/b/c.txt",
+         # test / [ and true / false
+         "[ 5 -gt 3 ]; echo \"gt=$?\"; [ -d td ] && echo dir-yes; [ ! -e nofile ] && echo no-nofile",
+         "true && echo t-yes; false || echo f-no",
+         # find
+         "mkdir -p find/a/b find/c; touch find/top find/a/x find/a/b/y find/c/z",
+         "find find -type f | sort",
+         "find find -name y | sort",
+         # xargs
+         "printf '%s\\n' 1 2 3 4 5 | xargs -n2 echo",
+         "echo a b c | xargs echo X",
+         # ln -s, readlink, realpath
+         "ln -s csv.txt clink; readlink clink; realpath clink",
+         # cp -r, mv, rm -r
+         "cp -r td tdcopy; diff -r td tdcopy && echo cp-ok",
+         "mv csv.txt data.csv; test -f data.csv && echo mv-ok",
+         "rm -rf tdcopy; test ! -e tdcopy && echo rm-ok",
+         # chmod, stat
+         "chmod 640 data.csv; stat -c '%a %F %s' data.csv; stat -c '%s %a %F' fruits.txt",
+         # env
+         "env | sort",
+         # nested functions
+         'outer() { inner() { echo "inner $1"; }; inner go; echo "outer end"; }; outer run',
+         # here-documents (quoted and expanding)
+         "cat <<'EOT'\nline-one\nline-two\nEOT",
+         "v=$(( 2 + 3 )); cat <<EOT\nsum=$v\nEOT",
+         # case
+         "for k in a b zz; do case $k in a) echo case-a;; b) echo case-b;; *) echo case-other;; esac; done"]
+    return "\n".join(L) + "\n"
+
+
+@milestone
+def busybox_applets():
+    """busybox runs a seeded script over 40+ applets and prints what Linux prints."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    script = applet_script(seed)
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/busybox", S_IFREG | 0o755, (REF / "busybox").read_bytes(), None),
+             *[(f"bin/{a}", S_IFLNK | 0o777, b"busybox", None) for a in BUSYBOX_APPLET_LINKS],
+             ("test.sh", S_IFREG | 0o755, script.encode(), None)]
+    init = build_program("exec_sh.c")
+    ref = qemu("ref", initramfs(init, extra), 180)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 180, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@script\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(rb is not None, "Linux ran the script (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "busybox applets output matches Linux byte for byte",
+             f"--- script\n{script}\n--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
 def cmd_milestone(args):
     name = args[0]
     if name not in MILESTONES:
