@@ -523,3 +523,4 @@ GEN(sched_rr_get_interval) {
     show("rr_interval", sc2(PR_NR_sched_rr_get_interval, 0, ts));
     puts_("  sec="); putu(*(u64 *)ts); putc_('\n');
     show("rr_interval bad", sc2(PR_NR_sched_rr_get_interval, 999999, ts));
+}
