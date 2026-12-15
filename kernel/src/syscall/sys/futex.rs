@@ -214,7 +214,8 @@ pub fn futex(args: &Args) -> isize {
             };
             if matches {
                 // Queue ourselves, then block until a FUTEX_WAKE unblocks us.
-                let me = crate::task::current_pid();
+                // Waiters are identified by tid (a thread, not the tgid).
+                let me = crate::task::current_tid();
                 // SAFETY: single-CPU kernel.
                 unsafe { WAITERS.entry(uaddr).or_default().push(me) };
                 crate::task::futex_block();

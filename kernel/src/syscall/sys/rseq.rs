@@ -21,17 +21,7 @@ const RSEQ_ALIGN: u64 = 32;
 
 pub fn call(args: &Args) -> isize {
     let (area, len, flags, sig) = (args.a0 as u64, args.a1 as u32, args.a2 as i32 as u32, args.a3 as u32);
-    let tid = crate::task::current_tid();
-    let res = rseq_call(area, len, flags, sig);
-    crate::serial::write_bytes(b"RSEQ tid=");
-    crate::serial::write_byte(0x30 + (tid % 10) as u8);
-    crate::serial::write_bytes(b" a=");
-    for sh in (0..64).step_by(4).rev() { crate::serial::write_byte(b"0123456789abcdef"[((area >> sh) & 15) as usize]); }
-    crate::serial::write_bytes(b" res=");
-    crate::serial::write_byte(0x30 + ((res.unsigned_abs() % 100) / 10) as u8);
-    crate::serial::write_byte(0x30 + (res.unsigned_abs() % 10) as u8);
-    crate::serial::write_bytes(b"\n");
-    res
+    rseq_call(area, len, flags, sig)
 }
 
 fn rseq_call(area: u64, len: u32, flags: u32, sig: u32) -> isize {

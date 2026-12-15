@@ -320,11 +320,12 @@ pub fn futex_block() {
     }
 }
 
-/// Make a blocked task runnable again (FUTEX_WAKE).
-pub fn futex_unblock(pid: u32) {
+/// Make a blocked task runnable again (FUTEX_WAKE). Waiters are identified by
+/// tid (threads share a tgid, so pid would be ambiguous).
+pub fn futex_unblock(tid: u32) {
     // SAFETY: single CPU.
     unsafe {
-        if let Some(t) = tasks().iter_mut().find(|t| t.pid == pid) {
+        if let Some(t) = tasks().iter_mut().find(|t| t.tid == tid) {
             if t.state == State::Blocked {
                 t.state = State::Runnable;
             }
