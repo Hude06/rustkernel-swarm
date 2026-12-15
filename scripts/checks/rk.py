@@ -182,14 +182,14 @@ def initramfs(init_elf, extra=()):
 
 # ---------------------------------------------------------------- QEMU
 
-def qemu(kind, initrd, timeout, stop=("@@done",), kernel=None, drive=None):
+def qemu(kind, initrd, timeout, stop=("@@done",), kernel=None, smp=1, drive=None):
     """Boot `kind` ("cand" or "ref") and return its console output (\\r removed).
     `drive`, if given, is attached as a virtio-blk raw disk."""
     if kind == "ref":
         kernel, cmdline = REF / "vmlinuz", LINUX_CMDLINE
     else:
         cmdline = CAND_CMDLINE
-    args = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "512M", "-smp", "1",
+    args = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "512M", "-smp", str(smp),
             "-nographic", "-no-reboot", "-monitor", "none", "-serial", "stdio", "-nodefaults",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-kernel", str(kernel), "-initrd", str(initrd), "-append", cmdline]
@@ -1667,6 +1667,38 @@ def preempt_timer():
             (cb is not None and cb == rb, "preempt-timer output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
+
+@milestone
+def smp():
+    """A seeded static glibc -pthread program run on -smp 4: the affinity
+    masks report the real CPU count, barrier-synchronized workers and a
+    detached racer produce deterministic per-slot values, and a fork child
+    does mmap/munmap churn while the parent waits. rustkernel must print what
+    Linux prints, byte for byte."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    prog = TMP / "smp-prog"
+    src = (ROOT / "ref" / "programs" / "smp_prog.c").read_text()
+    subprocess.run([cc(), "-static", "-pthread", "-O1", "-x", "c", f"-DSEED={seed}",
+                    "-o", str(prog), "-"], input=src, text=True, check=True)
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    init = build_program("exec_prog.c")
+    ref = qemu("ref", initramfs(init, extra), 120, smp=4)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel, smp=4)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(ran(rb, 'S-DONE'), "Linux ran the smp program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "smp program output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
 def virtio_blk_ext2_program(seed):
