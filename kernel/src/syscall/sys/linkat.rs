@@ -4,7 +4,7 @@
 //! is made to the symlink inode itself.
 
 use crate::fs::vfs;
-use crate::syscall::{errno::EINVAL, proc, Args};
+use crate::syscall::{at, errno::EINVAL, proc, Args};
 
 const AT_SYMLINK_FOLLOW: usize = 0x400;
 
@@ -30,9 +30,10 @@ pub fn call(args: &Args) -> isize {
         Ok(s) => s,
         Err(e) => return e,
     };
-    proc::with(|p| {
-        vfs::link_at(&p.root, &old, &new, flags & AT_SYMLINK_FOLLOW != 0)
-            .map(|_| 0)
-            .unwrap_or_else(|e| -e)
+    proc::with(|p| -> Result<isize, isize> {
+        let old = at::abs_path(p, args.a0 as i32 as i64, &old)?;
+        let new = at::abs_path(p, args.a2 as i32 as i64, &new)?;
+        vfs::link_at(&p.root, &old, &new, flags & AT_SYMLINK_FOLLOW != 0).map(|_| 0)
     })
+    .unwrap_or_else(|e| -e)
 }
