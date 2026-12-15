@@ -96,6 +96,10 @@ pub fn build_stat(inode: &crate::fs::vfs::InodeRef, nofollow: bool) -> alloc::ve
         let rdev = ((maj as u64) << 8) | (min as u64);
         st[40..48].copy_from_slice(&rdev.to_le_bytes());
     }
+    if let InodeKind::Blk(maj, min) = c.kind {
+        let rdev = ((maj as u64) << 8) | (min as u64);
+        st[40..48].copy_from_slice(&rdev.to_le_bytes());
+    }
     let size = c.size.unwrap_or(size as usize) as i64;
     st[48..56].copy_from_slice(&size.to_le_bytes());
     // st_atim @72, st_mtim @88 (each {sec i64, nsec u64}).

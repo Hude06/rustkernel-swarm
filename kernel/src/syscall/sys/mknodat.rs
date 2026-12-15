@@ -1,8 +1,46 @@
 //! mknodat(2), x86-64 syscall 259. Linux: https://man7.org/linux/man-pages/man2/mknodat.2.html
-//! Stub: returns -ENOSYS. Its parity item is `mknodat` (ref/sysfuzz/gen/mknodat.c, if listed).
+//!
+//! Creates a FIFO, character, block, socket or regular node. An existing
+//! entry (or a directory) is EEXIST; a directory mode is EPERM; a mode
+//! without type bits creates a regular file, as the reference does.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::fs::vfs::{self, CharDev, InodeKind, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG, S_IFSOCK};
+use crate::syscall::{at, errno::*, proc, Args};
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    let dirfd = args.a0 as i32 as i64;
+    let mode = args.a2 as u32;
+    let dev = args.a3 as u32;
+    let path = match at::user_path(args.a1) {
+        Ok(s) => s,
+        Err(e) => return -e,
+    };
+    let maj = (dev >> 8) & 0xfff;
+    let min = dev & 0xff;
+    proc::with(|p| -> Result<isize, isize> {
+        let full = at::abs_path(p, dirfd, &path)?;
+        let (parent, name) = vfs::lookup_parent(&p.root, &full)?;
+        if name.is_empty() || name == "." || name == ".." || parent.borrow().children.contains_key(&name) {
+            return Err(EEXIST);
+        }
+        let typebits = mode & 0o170000;
+        let kind = match typebits {
+            S_IFIFO => InodeKind::Fifo,
+            S_IFCHR => InodeKind::Chr(CharDev::Raw(maj, min)),
+            S_IFBLK => InodeKind::Blk(maj, min),
+            S_IFSOCK => InodeKind::Sock,
+            S_IFDIR => return Err(EPERM),
+            // No type bits: a regular file, as the reference does.
+            _ => InodeKind::File,
+        };
+        // Linux's mknod applies the umask to the permission bits; a mode
+        // without type bits still makes a regular file.
+        let umask = crate::proc::with(|q| q.umask) as u32;
+        let perms = mode & 0o7777 & !umask;
+        let m = if typebits == 0 { S_IFREG | perms } else { typebits | perms };
+        let i = vfs::inode(kind, m);
+        parent.borrow_mut().children.insert(name, i);
+        Ok(0)
+    })
+    .unwrap_or_else(|e: isize| -e)
 }
