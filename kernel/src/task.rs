@@ -28,6 +28,8 @@ const KSTACK_WORDS: usize = 32 * 1024 / 16;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     Runnable,
+    /// Blocked in a futex wait until a FUTEX_WAKE makes it runnable again.
+    Blocked,
     /// Exited; holds the wait status (`code << 8`, or the signal number).
     Zombie(i32),
     /// Auto-reaped on exit (clone(2) with exit_signal 0): not waitable, not
@@ -154,6 +156,30 @@ fn pick_next() -> Option<usize> {
 pub fn yield_now() {
     if let Some(i) = pick_next() {
         switch_to(i);
+    }
+}
+
+/// Block the running task on a futex word until `unblock` makes it runnable.
+/// Returns when woken (the waiter list is managed by the futex code).
+pub fn futex_block() {
+    current().state = State::Blocked;
+    yield_now();
+    // A waker set us Runnable before switching back; if we are still Blocked
+    // (spurious), yield again.
+    while current().state == State::Blocked {
+        yield_now();
+    }
+}
+
+/// Make a blocked task runnable again (FUTEX_WAKE).
+pub fn futex_unblock(pid: u32) {
+    // SAFETY: single CPU.
+    unsafe {
+        if let Some(t) = tasks().iter_mut().find(|t| t.pid == pid) {
+            if t.state == State::Blocked {
+                t.state = State::Runnable;
+            }
+        }
     }
 }
 
