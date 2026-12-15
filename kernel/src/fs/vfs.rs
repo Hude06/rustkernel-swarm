@@ -70,6 +70,12 @@ pub enum InodeKind {
     File,
     Dir,
     Chr(CharDev),
+    /// A block device node (major, minor).
+    Blk(u32, u32),
+    /// A FIFO (named pipe) node.
+    Fifo,
+    /// A socket node.
+    Sock,
     /// A symbolic link; `data` holds the target.
     Link,
 }

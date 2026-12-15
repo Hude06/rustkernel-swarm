@@ -18,12 +18,18 @@ const DT_REG: u8 = 8;
 const DT_CHR: u8 = 2;
 const DT_DIR: u8 = 4;
 const DT_LNK: u8 = 10;
+const DT_BLK: u8 = 6;
+const DT_FIFO: u8 = 1;
+const DT_SOCK: u8 = 12;
 
 fn dtype(kind: &InodeKind, mode: u32) -> u8 {
     match kind {
         InodeKind::Dir => DT_DIR,
         InodeKind::Link => DT_LNK,
         InodeKind::Chr(_) => DT_CHR,
+        InodeKind::Blk(_, _) => DT_BLK,
+        InodeKind::Fifo => DT_FIFO,
+        InodeKind::Sock => DT_SOCK,
         InodeKind::File => {
             if mode & 0o170000 == S_IFREG {
                 DT_REG
