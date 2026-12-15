@@ -62,6 +62,7 @@ pub const ENOPROTOOPT: isize = 92;
 pub const EPROTONOSUPPORT: isize = 93;
 pub const ESOCKTNOSUPPORT: isize = 94;
 pub const EOPNOTSUPP: isize = 95;
+pub const EREMOTE: isize = 126;
 pub const EPFNOSUPPORT: isize = 96;
 pub const EAFNOSUPPORT: isize = 97;
 pub const EADDRINUSE: isize = 98;

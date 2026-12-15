@@ -68,6 +68,10 @@ pub struct Proc {
     pub mempolicy_mask: u64,
     /// Installed seccomp filter (SECCOMP_MODE_FILTER); empty = no filter.
     pub seccomp: Vec<crate::syscall::sys::seccomp::Filter>,
+    /// ptrace(TRACEME) has marked this process traceable.
+    pub traced: bool,
+    /// Nice value (getpriority/setpriority); 0 at boot, priority = 20 - nice.
+    pub nice: i32,
 }
 
 /// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
@@ -169,6 +173,8 @@ impl Proc {
             mempolicy_mode: 2,
             mempolicy_mask: 1,
             seccomp: Vec::new(),
+            traced: false,
+            nice: 0,
         }
     }
 
