@@ -22,7 +22,7 @@ const DT_FIFO: u8 = 1;
 const DT_BLK: u8 = 6;
 const DT_SOCK: u8 = 12;
 
-fn dtype(kind: &InodeKind, mode: u32) -> u8 {
+pub fn dtype(kind: &InodeKind, mode: u32) -> u8 {
     match kind {
         InodeKind::Dir => DT_DIR,
         InodeKind::Link => DT_LNK,
