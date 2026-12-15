@@ -627,6 +627,33 @@ pub struct OpenFile {
     /// by how many of these are alive, so dup, fork, close and exit keep the
     /// counts right without bookkeeping.
     pipe_end: Option<Rc<()>>,
+    /// Set for event-source fds (eventfd, signalfd, timerfd, inotify,
+    /// fanotify).
+    pub ev: Option<Rc<RefCell<EventSrc>>>,
+}
+
+/// The kinds of event-source fd.
+#[derive(Clone, Copy, PartialEq)]
+pub enum EvKind {
+    Eventfd,
+    Signal,
+    Timer,
+    Inotify,
+    Fanotify,
+}
+
+/// Shared state of an event-source fd: the eventfd counter (and its
+/// semaphore mode), the signalfd mask and the inotify watch-descriptor
+/// counter.
+pub struct EventSrc {
+    pub kind: EvKind,
+    pub counter: u64,
+    pub sem: bool,
+    pub mask: u64,
+    /// Next inotify watch descriptor; Linux numbers them from 1.
+    pub next_wd: i32,
+    /// Active inotify watch descriptors on this instance.
+    pub wds: alloc::vec::Vec<i32>,
 }
 
 /// Linux's default pipe capacity.
@@ -645,8 +672,8 @@ impl Pipe {
         let r = Rc::new(());
         let w = Rc::new(());
         let pipe = Rc::new(RefCell::new(Pipe { buf: Vec::new(), read_end: Rc::downgrade(&r), write_end: Rc::downgrade(&w) }));
-        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r) };
-        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w) };
+        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r), ev: None };
+        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w), ev: None };
         (rf, wf)
     }
     /// Fds open on the read end.
@@ -669,11 +696,25 @@ impl OpenFile {
             dir_off: self.dir_off,
             pipe: self.pipe.clone(),
             pipe_end: self.pipe_end.clone(),
+            ev: self.ev.clone(),
         }
     }
 
     pub fn new(inode: InodeRef, flags: u32) -> Self {
-        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None }
+        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None }
+    }
+
+    /// An event-source fd (eventfd and friends), readable and writable.
+    pub fn new_event(kind: EvKind, flags: u32, counter: u64, sem: bool, mask: u64) -> Self {
+        OpenFile {
+            inode: null_inode(),
+            offset: 0,
+            flags: O_RDWR | (flags & (O_NONBLOCK | O_CLOEXEC)),
+            dir_off: 0,
+            pipe: None,
+            pipe_end: None,
+            ev: Some(Rc::new(RefCell::new(EventSrc { kind, counter, sem, mask, next_wd: 1, wds: alloc::vec::Vec::new() }))),
+        }
     }
 
     fn writable(&self) -> bool {
@@ -715,6 +756,27 @@ impl ReadFile for OpenFile {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, isize> {
         if !self.readable() {
             return Err(EBADF);
+        }
+        if let Some(ev) = self.ev.clone() {
+            // Event sources read as an 8-byte little-endian value; the
+            // counter resets (or steps down by one in semaphore mode).
+            if buf.len() < 8 {
+                return Err(EINVAL);
+            }
+            loop {
+                let mut e = ev.borrow_mut();
+                if e.counter > 0 {
+                    let v = if e.sem { 1 } else { e.counter };
+                    e.counter = if e.sem { e.counter - 1 } else { 0 };
+                    buf[..8].copy_from_slice(&v.to_le_bytes());
+                    return Ok(8);
+                }
+                if self.flags & O_NONBLOCK != 0 {
+                    return Err(EAGAIN);
+                }
+                drop(e);
+                crate::task::yield_now();
+            }
         }
         if let Some(p) = self.pipe.clone() {
             if buf.is_empty() {
@@ -765,6 +827,21 @@ impl WriteFile for OpenFile {
         if !self.writable() {
             return Err(EBADF);
         }
+        if let Some(ev) = self.ev.clone() {
+            // Only eventfd takes writes: exactly 8 bytes added to the counter.
+            if ev.borrow().kind != EvKind::Eventfd {
+                return Err(EINVAL);
+            }
+            if buf.len() != 8 {
+                return Err(EINVAL);
+            }
+            let mut val = [0u8; 8];
+            val.copy_from_slice(&buf[..8]);
+            let val = u64::from_le_bytes(val);
+            let mut e = ev.borrow_mut();
+            e.counter = e.counter.saturating_add(val).min(u64::MAX - 1);
+            return Ok(8);
+        }
         if let Some(p) = self.pipe.clone() {
             let mut done = 0;
             loop {
@@ -809,7 +886,7 @@ impl WriteFile for OpenFile {
 
 impl SeekFile for OpenFile {
     fn seek(&mut self, pos: SeekFrom) -> Result<usize, isize> {
-        if self.pipe.is_some() {
+        if self.pipe.is_some() || self.ev.is_some() {
             return Err(ESPIPE);
         }
         let len = self.inode.borrow().data.len();
