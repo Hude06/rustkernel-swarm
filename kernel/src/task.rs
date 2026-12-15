@@ -1,0 +1,444 @@
+//! Tasks: processes, the scheduler, fork, execve, exit and wait.
+//!
+//! Every task is a single-threaded process with its own kernel stack, saved
+//! x87/SSE state and FS base, memory (`crate::proc::Proc`: address space,
+//! brk, umask, ...) and files (`crate::syscall::proc::Proc`: fd table, cwd).
+//! The CPU is shared cooperatively: a task runs until it blocks (`yield_now`
+//! from a pipe read or write, `wait4`) or exits; there is no timer
+//! preemption yet. A switch reloads CR3, points the syscall entry, the TSS and
+//! the `with` accessors at the next task, swaps FPU state and FS base, then
+//! swaps kernel stacks with `arch::syscall::switch`.
+//!
+//! A task that never ran starts at `syscall_exit` with a prepared
+//! `UserFrame`, so a fork child "returns" from the same syscall with 0 and
+//! `/init` starts at its entry point.
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::arch::syscall::{self as asys, FpuState, UserFrame};
+use crate::syscall::errno::*;
+
+/// Kernel stack per task.
+const KSTACK_WORDS: usize = 32 * 1024 / 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Runnable,
+    /// Exited; holds the wait status (`code << 8`, or the signal number).
+    Zombie(i32),
+}
+
+pub struct Task {
+    pub pid: u32,
+    pub ppid: u32,
+    pub state: State,
+    kstack: Box<[u128; KSTACK_WORDS]>,
+    /// The kernel RSP saved by `switch` while the task is not running.
+    rsp: usize,
+    fpu: Box<FpuState>,
+    fs_base: u64,
+    pub mem: Box<crate::proc::Proc>,
+    pub files: Box<crate::syscall::proc::Proc>,
+    /// The path the running image was exec'd from.
+    pub exe: String,
+    /// CLONE_CHILD_CLEARTID: zeroed when the task exits.
+    pub clear_child_tid: usize,
+}
+
+impl Task {
+    fn kstack_top(&self) -> usize {
+        self.kstack.as_ptr() as usize + KSTACK_WORDS * 16
+    }
+}
+
+static mut TASKS: Vec<Box<Task>> = Vec::new();
+/// Pid of the running task (0 before /init).
+static mut CURRENT: u32 = 0;
+static mut NEXT_PID: u32 = 1;
+/// Where the boot context's RSP goes when /init first runs (never resumed).
+static mut BOOT_RSP: usize = 0;
+
+#[allow(static_mut_refs)]
+fn tasks() -> &'static mut Vec<Box<Task>> {
+    // SAFETY: single CPU, no preemption: only one kernel path runs at a time.
+    unsafe { &mut TASKS }
+}
+
+fn index_of(pid: u32) -> Option<usize> {
+    tasks().iter().position(|t| t.pid == pid)
+}
+
+/// The running task's pid (Linux's tgid; also its tid).
+pub fn current_pid() -> u32 {
+    // SAFETY: plain read on a single CPU.
+    unsafe { CURRENT }
+}
+
+/// The running task.
+pub fn current() -> &'static mut Task {
+    let i = index_of(current_pid()).expect("no current task");
+    &mut tasks()[i]
+}
+
+/// The running task's parent pid (0 for /init).
+pub fn current_ppid() -> u32 {
+    current().ppid
+}
+
+fn new_kstack() -> Box<[u128; KSTACK_WORDS]> {
+    // Built on the heap directly: a 32 KiB array would not fit the boot stack.
+    let v: Vec<u128> = alloc::vec![0u128; KSTACK_WORDS];
+    let b: Box<[u128]> = v.into_boxed_slice();
+    // SAFETY: the slice has exactly KSTACK_WORDS elements.
+    unsafe { Box::from_raw(Box::into_raw(b) as *mut [u128; KSTACK_WORDS]) }
+}
+
+/// Make `next` the running task: everything but the stack swap.
+fn install(next: &mut Task) {
+    next.mem.vm.space().activate();
+    crate::mm::vma::set_current_ptr(&mut next.mem.vm);
+    crate::proc::set_current(&mut *next.mem);
+    crate::syscall::proc::set_current(&mut *next.files);
+    asys::set_kernel_stack(next.kstack_top());
+    next.fpu.restore();
+    asys::write_fs_base(next.fs_base);
+    // SAFETY: single CPU.
+    unsafe { CURRENT = next.pid };
+}
+
+/// Switch from the running task (if any) to the task at index `ni`.
+fn switch_to(ni: usize) {
+    let save: *mut usize = match index_of(current_pid()) {
+        Some(ci) => {
+            if ci == ni {
+                return;
+            }
+            let c = &mut tasks()[ci];
+            c.fpu.save();
+            c.fs_base = asys::read_fs_base();
+            &mut c.rsp
+        }
+        // SAFETY: only the address of the static is taken.
+        None => unsafe { &raw mut BOOT_RSP },
+    };
+    let next = &mut tasks()[ni];
+    install(next);
+    let rsp = next.rsp;
+    // SAFETY: `rsp` was saved by `switch` or built by `prepare_stack` on the
+    // next task's live kernel stack; `save` points into a live Task (or BOOT_RSP).
+    unsafe { asys::switch(save, rsp) };
+}
+
+/// The next runnable task after the running one, round robin.
+fn pick_next() -> Option<usize> {
+    let ts = tasks();
+    let n = ts.len();
+    let start = index_of(current_pid()).map_or(0, |i| i + 1);
+    (0..n).map(|k| (start + k) % n).find(|&i| ts[i].state == State::Runnable)
+}
+
+/// Let another runnable task run; returns when this task is picked again.
+/// Blocking waits loop on this.
+pub fn yield_now() {
+    if let Some(i) = pick_next() {
+        switch_to(i);
+    }
+}
+
+/// Create /init (pid 1) from a loaded image and run it. Never returns.
+pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, files: crate::syscall::proc::Proc) -> ! {
+    let mem = Box::new(crate::proc::Proc::new(vm, loaded.image_end));
+    let frame = UserFrame { rip: loaded.entry as u64, rsp: loaded.rsp as u64, rflags: 0x202, ..Default::default() };
+    let pid = alloc_pid();
+    let mut t = Box::new(Task {
+        pid,
+        ppid: 0,
+        state: State::Runnable,
+        kstack: new_kstack(),
+        rsp: 0,
+        fpu: Box::new(FpuState::initial()),
+        fs_base: 0,
+        mem,
+        files: Box::new(files),
+        exe: String::from("/init"),
+        clear_child_tid: 0,
+    });
+    t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
+    tasks().push(t);
+    let i = tasks().len() - 1;
+    switch_to(i);
+    unreachable!("the boot context is never resumed")
+}
+
+fn alloc_pid() -> u32 {
+    // SAFETY: single CPU.
+    unsafe {
+        let p = NEXT_PID;
+        NEXT_PID += 1;
+        p
+    }
+}
+
+pub const CLONE_VM: u64 = 0x100;
+pub const CLONE_VFORK: u64 = 0x4000;
+pub const CLONE_THREAD: u64 = 0x10000;
+pub const CLONE_SETTLS: u64 = 0x80000;
+pub const CLONE_PARENT_SETTID: u64 = 0x100000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
+
+/// fork/vfork/clone: a new process copying the running one. Memory is copied
+/// eagerly (CLONE_VM is treated as a copy too: vfork children only exec or
+/// exit, so they cannot tell). Returns the child's pid to the parent; the
+/// child returns 0 from the same syscall.
+pub fn fork(flags: u64, newsp: usize, ptid: usize, ctid: usize, tls: u64) -> isize {
+    if flags & CLONE_THREAD != 0 {
+        return -EINVAL; // threads come later
+    }
+    let pid = alloc_pid();
+    let parent = current();
+    let mut frame = *asys::user_frame();
+    frame.rax = 0;
+    if newsp != 0 {
+        frame.rsp = newsp as u64;
+    }
+    let mut fpu = Box::new(FpuState::initial());
+    fpu.save();
+    let fs_base = if flags & CLONE_SETTLS != 0 { tls } else { asys::read_fs_base() };
+    let mut mem = Box::new((*parent.mem).clone());
+    if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
+        mem.vm.write_bytes(ctid, &(pid as i32).to_le_bytes());
+    }
+    let files = Box::new(parent.files.fork_clone());
+    let mut t = Box::new(Task {
+        pid,
+        ppid: parent.pid,
+        state: State::Runnable,
+        kstack: new_kstack(),
+        rsp: 0,
+        fpu,
+        fs_base,
+        mem,
+        files,
+        exe: parent.exe.clone(),
+        clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
+    });
+    t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
+    tasks().push(t);
+    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
+        let v = pid as i32;
+        crate::uaccess::copy_to_user(ptid, &v as *const i32 as *const u8, 4);
+    }
+    if flags & CLONE_VFORK != 0 {
+        // The parent sleeps until the child execs or exits; running the child
+        // until it blocks or finishes is close enough (it exec's at once).
+        if let Some(i) = index_of(pid) {
+            switch_to(i);
+        }
+    }
+    pid as isize
+}
+
+/// End the running task with wait status `status` (`code << 8` for exit,
+/// the signal number for a fatal signal). Never returns.
+pub fn exit_current(status: i32) -> ! {
+    let me = current();
+    if me.pid == 1 {
+        // Linux panics when init exits; the checks have stopped reading by now.
+        crate::halt();
+    }
+    if me.clear_child_tid != 0 {
+        let z = 0i32;
+        crate::uaccess::copy_to_user(me.clear_child_tid, &z as *const i32 as *const u8, 4);
+    }
+    // Close every fd now so pipe readers see EOF; memory goes when reaped
+    // (its page tables are still loaded in CR3 until the switch below).
+    me.files.fds = crate::fs::vfs::FdTable::new();
+    me.state = State::Zombie(status);
+    let my_pid = me.pid;
+    for t in tasks().iter_mut() {
+        if t.ppid == my_pid {
+            t.ppid = 1;
+        }
+    }
+    match pick_next() {
+        Some(i) => switch_to(i),
+        None => crate::halt(), // nothing left to run
+    }
+    unreachable!("a zombie is never resumed")
+}
+
+const WNOHANG: usize = 1;
+const WUNTRACED: usize = 2;
+const WCONTINUED: usize = 8;
+const WNOTHREAD: usize = 0x2000_0000;
+const WALL: usize = 0x4000_0000;
+const WCLONE: usize = 0x8000_0000;
+
+/// wait4(pid, wstatus, options, rusage).
+pub fn wait4(pid: i64, wstatus: usize, options: usize, rusage: usize) -> isize {
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WNOTHREAD | WALL | WCLONE) != 0 {
+        return -EINVAL;
+    }
+    if pid == i32::MIN as i64 {
+        return -ESRCH;
+    }
+    let me = current_pid();
+    loop {
+        let matches = |t: &Task| t.ppid == me && (pid <= 0 || t.pid as i64 == pid);
+        let ts = tasks();
+        if !ts.iter().any(|t| matches(t)) {
+            return -ECHILD;
+        }
+        if let Some(i) = ts.iter().position(|t| matches(t) && matches!(t.state, State::Zombie(_))) {
+            let State::Zombie(status) = ts[i].state else { unreachable!() };
+            let cpid = ts[i].pid;
+            if wstatus != 0 && crate::uaccess::copy_to_user(wstatus, &status as *const i32 as *const u8, 4) != 0 {
+                return -EFAULT;
+            }
+            if rusage != 0 {
+                let z = [0u8; 144];
+                if crate::uaccess::copy_to_user(rusage, z.as_ptr(), z.len()) != 0 {
+                    return -EFAULT;
+                }
+            }
+            // Reap: frees its memory, page tables and kernel stack.
+            let t = ts.remove(i);
+            drop(t);
+            return cpid as isize;
+        }
+        if options & WNOHANG != 0 {
+            return 0;
+        }
+        if pick_next().map_or(true, |i| tasks()[i].pid == me) {
+            // Nobody else can run: the children are all blocked forever.
+            return -ECHILD;
+        }
+        yield_now();
+    }
+}
+
+/// Copy a NULL-terminated array of user string pointers (argv/envp).
+fn user_strings(ptr: usize) -> Result<Vec<Vec<u8>>, isize> {
+    let mut out = Vec::new();
+    if ptr == 0 {
+        return Ok(out);
+    }
+    let mut total = 0usize;
+    loop {
+        let mut p: u64 = 0;
+        if crate::uaccess::copy_from_user(&mut p as *mut u64 as *mut u8, ptr + out.len() * 8, 8) != 0 {
+            return Err(EFAULT);
+        }
+        if p == 0 {
+            return Ok(out);
+        }
+        let s = crate::syscall::proc::user_path(p as usize)?;
+        total += s.len() + 1 + 8;
+        if total > 2 * 1024 * 1024 {
+            return Err(E2BIG);
+        }
+        out.push(s.into_bytes());
+    }
+}
+
+/// execve(path, argv, envp): replace the running image.
+pub fn execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> isize {
+    let path = match crate::syscall::proc::user_path(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return -e,
+    };
+    let argv = match user_strings(argv_ptr) {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    let envp = match user_strings(envp_ptr) {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    if path.is_empty() {
+        return -ENOENT;
+    }
+    match exec_path(&path, argv, &envp, 0) {
+        Ok(()) => 0,
+        Err(e) => -e,
+    }
+}
+
+/// Look up `path`, check it can be executed and return its bytes.
+fn read_executable(path: &str) -> Result<Vec<u8>, isize> {
+    use crate::fs::vfs::InodeKind;
+    let ino = crate::syscall::proc::with(|p| {
+        let full = crate::syscall::proc::absolute(p, path);
+        crate::fs::vfs::resolve_e(&p.root, &full)
+    })?;
+    let i = ino.borrow();
+    match i.kind {
+        InodeKind::Dir => return Err(EACCES),
+        InodeKind::File => {}
+        _ => return Err(EACCES),
+    }
+    if i.mode & 0o111 == 0 {
+        return Err(EACCES);
+    }
+    Ok(i.data.clone())
+}
+
+fn exec_path(path: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], depth: usize) -> Result<(), isize> {
+    let data = read_executable(path)?;
+    if data.starts_with(b"#!") {
+        if depth >= 4 {
+            return Err(ELOOP);
+        }
+        // "#!interp [arg]": argv becomes interp [arg] path argv[1..].
+        let line_end = data.iter().position(|&b| b == b'\n').unwrap_or(data.len()).min(256);
+        let line = core::str::from_utf8(&data[2..line_end]).map_err(|_| ENOEXEC)?.trim();
+        let (interp, arg) = match line.find([' ', '\t']) {
+            Some(k) => (&line[..k], Some(line[k..].trim())),
+            None => (line, None),
+        };
+        if interp.is_empty() {
+            return Err(ENOEXEC);
+        }
+        let mut nargv: Vec<Vec<u8>> = Vec::new();
+        nargv.push(interp.as_bytes().to_vec());
+        if let Some(a) = arg.filter(|a| !a.is_empty()) {
+            nargv.push(a.as_bytes().to_vec());
+        }
+        nargv.push(path.as_bytes().to_vec());
+        nargv.extend(argv.into_iter().skip(1));
+        let interp = String::from(interp);
+        return exec_path(&interp, nargv, envp, depth + 1);
+    }
+    if !crate::exec::is_elf(&data) {
+        return Err(ENOEXEC);
+    }
+    let mut vm = crate::mm::vma::VmaSpace::new().map_err(|_| ENOMEM)?;
+    let av: Vec<&[u8]> = argv.iter().map(|v| v.as_slice()).collect();
+    let ev: Vec<&[u8]> = envp.iter().map(|v| v.as_slice()).collect();
+    let loaded = crate::exec::load(&mut vm, &data, &av, &ev, path.as_bytes()).map_err(|e| match e {
+        crate::exec::LoadError::OutOfMemory => ENOMEM,
+        _ => ENOEXEC,
+    })?;
+    drop(data);
+    // Point of no return: switch to the new image.
+    let t = current();
+    vm.space().activate();
+    t.mem.exec_replace(vm, loaded.image_end, path);
+    crate::mm::vma::set_current_ptr(&mut t.mem.vm);
+    for fd in t.files.fds.cloexec_fds() {
+        t.files.fds.close(fd);
+    }
+    t.exe = String::from(path);
+    t.clear_child_tid = 0;
+    t.fs_base = 0;
+    asys::write_fs_base(0);
+    FpuState::initial().restore();
+    let f = asys::user_frame();
+    *f = UserFrame { rip: loaded.entry as u64, rsp: loaded.rsp as u64, rflags: 0x202, ..Default::default() };
+    Ok(())
+}

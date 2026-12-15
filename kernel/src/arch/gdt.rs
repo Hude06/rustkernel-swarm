@@ -159,3 +159,14 @@ pub fn code_segment() -> u16 {
     cs
 }
 
+
+/// Set TSS.rsp0, the stack the CPU switches to on an interrupt or exception
+/// from ring 3 (the running task's kernel stack top).
+pub fn set_rsp0(top: u64) {
+    // SAFETY: single CPU, interrupts off in the kernel; the CPU reads rsp0 only
+    // on a ring 3 -> ring 0 transition, which cannot happen during this store.
+    unsafe {
+        let tss = &raw mut TSS;
+        core::ptr::write_unaligned(&raw mut (*tss).rsp[0], top);
+    }
+}

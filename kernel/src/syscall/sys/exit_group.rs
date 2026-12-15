@@ -1,11 +1,10 @@
 //! exit_group(2), x86-64 syscall 231. Linux: https://man7.org/linux/man-pages/man2/exit_group.2.html
 //!
-//! With a single task, ending the group ends the machine: stop the VM through
-//! the isa-debug-exit device (as `crate::halt` does). Process tables and
-//! reaping come with the task module.
+//! Ends the calling process with status `(code & 0xff) << 8`. When /init
+//! exits the machine stops (Linux would panic).
 
 use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    crate::halt()
+pub fn call(args: &Args) -> isize {
+    crate::task::exit_current(((args.a0 as i32) & 0xff) << 8)
 }

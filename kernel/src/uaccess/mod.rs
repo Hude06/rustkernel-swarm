@@ -11,10 +11,20 @@ use crate::mm::frame::FRAME_SIZE;
 use crate::mm::pagetable;
 use crate::syscall::errno::EFAULT;
 
+/// True when `[va, va + len)` may be accessed: demand pages of the current
+/// space are filled first (as a user access would fault them in), then every
+/// page must be present and user-reachable.
+fn user_ok(va: usize, len: usize, write: bool) -> bool {
+    if !pagetable::check_user_range(va, len) {
+        crate::mm::vma::fault_in_user(va, len, write);
+    }
+    pagetable::check_user_range(va, len)
+}
+
 /// Copy `n` bytes from the user pointer `user_src` into `dst`.
 /// 0 on success, `-EFAULT` if any byte of the range is not user-mapped.
 pub fn copy_from_user(dst: *mut u8, user_src: usize, n: usize) -> isize {
-    if !pagetable::check_user_range(user_src, n) {
+    if !user_ok(user_src, n, false) {
         return -EFAULT;
     }
     // SAFETY: the range was just checked, and `dst` is kernel memory the
@@ -28,7 +38,7 @@ pub fn copy_from_user(dst: *mut u8, user_src: usize, n: usize) -> isize {
 /// Copy `n` bytes from `src` into the user pointer `user_dst`.
 /// 0 on success, `-EFAULT` if any byte of the range is not user-mapped.
 pub fn copy_to_user(user_dst: usize, src: *const u8, n: usize) -> isize {
-    if !pagetable::check_user_range(user_dst, n) {
+    if !user_ok(user_dst, n, true) {
         return -EFAULT;
     }
     // SAFETY: as in `copy_from_user`.
@@ -63,7 +73,7 @@ pub fn strncpy_from_user(dst: *mut u8, user_src: usize, max: usize) -> isize {
     while i < max {
         let page = (user_src + i) & !(FRAME_SIZE - 1);
         if page != checked_page {
-            if !pagetable::check_user_range(page, FRAME_SIZE) {
+            if !user_ok(page, FRAME_SIZE, false) {
                 return -EFAULT;
             }
             checked_page = page;

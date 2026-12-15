@@ -37,7 +37,7 @@ pub fn call(args: &Args) -> isize {
     if end > TASK_SIZE {
         return -ENOMEM;
     }
-    let mapped = proc::with(|p| (start..end).step_by(FRAME_SIZE).all(|va| p.aspace.translate(va).is_some()));
+    let mapped = proc::with(|p| (start..end).step_by(FRAME_SIZE).all(|va| p.vm.find(va).is_some()));
     if !mapped {
         return -ENOMEM;
     }
