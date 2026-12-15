@@ -32,15 +32,11 @@ pub fn call(args: &Args) -> isize {
         let t = crate::proc::with(|_| crate::task::current().timer_us);
         (t / 1_000_000, t % 1_000_000)
     };
-    crate::serial::write_bytes(b"SETIT out\n");
     let mut old = [0u8; 32];
     old[0..16].copy_from_slice(&tv(v_sec, v_usec)); // value; interval stays 0
     if which == 0 {
         let us = sec * 1_000_000 + usec;
         crate::proc::with(|_| crate::task::current().timer_us = us);
-        crate::serial::write_bytes(b"SETIT us=");
-        for sh in (0..64).step_by(4).rev(){crate::serial::write_byte(b"0123456789abcdef"[((us>>sh)&0xf) as usize]);}
-        crate::serial::write_byte(b'\n');
     }
     if uaccess::copy_to_user(args.a2, old.as_ptr(), old.len()) != 0 {
         return -EFAULT;
