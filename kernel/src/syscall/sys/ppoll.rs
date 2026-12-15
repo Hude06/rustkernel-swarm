@@ -1,8 +1,12 @@
 //! ppoll(2), x86-64 syscall 271. Linux: https://man7.org/linux/man-pages/man2/ppoll.2.html
-//! Stub: returns -ENOSYS. Its parity item is `ppoll` (ref/sysfuzz/gen/ppoll.c, if listed).
+//!
+//! poll(2) plus a sigmask and an explicit timeout pointer. The kernel is
+//! single-threaded and never blocks, so the sigmask and timeout are not acted
+//! on; the fd-set logic is shared with poll.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::sys::poll::call as poll_call;
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    poll_call(args)
 }
