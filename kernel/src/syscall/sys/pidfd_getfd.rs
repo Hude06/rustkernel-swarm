@@ -17,7 +17,8 @@ pub fn call(args: &Args) -> isize {
     };
     match proc::with(|p| p.fds.get(u).and_then(|of| of.ev.clone())) {
         Some(src) if src.borrow().kind == EvKind::Pidfd => {}
-        _ => return -EBADFD,
+        // Linux's pidfd_getfd reports a non-pidfd as EBADF, not EBADFD.
+        _ => return -EBADF,
     }
     let tu = match proc::with(|p| proc::fd_of(p, target)) {
         Ok(u) => u,
