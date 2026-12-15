@@ -79,7 +79,8 @@ pub fn build_stat(inode: &crate::fs::vfs::InodeRef, nofollow: bool) -> alloc::ve
         size = c.data.len();
     }
     let mut st = vec![0u8; 144];
-    // st_nlink @16, st_mode @24, st_uid @28, st_gid @32, st_rdev @40, st_size @48.
+    // st_ino @0, st_nlink @16, st_mode @24, st_uid @28, st_gid @32, st_rdev @40, st_size @48.
+    st[0..8].copy_from_slice(&c.ino.to_le_bytes());
     st[16..24].copy_from_slice(&nlink.to_le_bytes());
     st[24..28].copy_from_slice(&(mode as u32).to_le_bytes());
     st[28..32].copy_from_slice(&c.uid.to_le_bytes());
