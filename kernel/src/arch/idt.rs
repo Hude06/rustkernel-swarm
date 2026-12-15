@@ -10,7 +10,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, USER_CS, USER_DS};
+use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 
 pub const BREAKPOINT: u64 = 3;
 pub const DOUBLE_FAULT: u64 = 8;
@@ -337,11 +337,16 @@ extern "C" fn irq(f: &mut Frame) {
     super::timer::eoi();
     // QEMU pushes CS/SS = 0x33/0x2b (the two TSS GDT slots) into the ring-3
     // interrupt frame on the first interrupt after a fresh entry into user
-    // mode, and `iretq` to a zero descriptor #GPs. Normalize a user frame to
-    // the real user segments (same fix the page-fault path applies).
+    // mode, and `iretq` to a zero descriptor #GPs. The timer can also fire
+    // mid stack-switch and the CPU pushes data-segment values (CS=0x10 /
+    // SS=0x18); `iretq` to a data-segment CS #GPs. Force the correct segment
+    // pair for the interrupted privilege level.
     if f.cs & 3 == 3 {
         f.cs = USER_CS as u64;
         f.ss = USER_DS as u64;
+    } else {
+        f.cs = KERNEL_CS as u64;
+        f.ss = KERNEL_DS as u64;
     }
     crate::task::timer_tick();
 }
