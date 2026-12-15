@@ -421,6 +421,44 @@ pub fn unlink(root: &InodeRef, path: &str) -> Result<(), isize> {
     parent.borrow_mut().children.remove(&name);
     Ok(())
 }
+
+/// Rename `oldpath` onto `newpath`, replacing `newpath` if it exists. The
+/// entry is moved, not copied, so a symlink is renamed as a symlink. A file
+/// onto a directory is EISDIR; a directory onto a non-directory is ENOTDIR;
+/// a missing newpath parent is ENOENT. Renaming onto itself is a no-op 0.
+pub fn rename(root: &InodeRef, oldpath: &str, newpath: &str) -> Result<(), isize> {
+    let old_name = components(oldpath).last().ok_or(ENOENT)?.to_string();
+    let old_parent = parent_of(root, oldpath).ok_or(ENOENT)?;
+    if !matches!(old_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let child = old_parent
+        .borrow()
+        .children
+        .get(&old_name)
+        .cloned()
+        .ok_or(ENOENT)?;
+    let new_name = components(newpath).last().ok_or(ENOENT)?.to_string();
+    let new_parent = parent_of(root, newpath).ok_or(ENOENT)?;
+    if !matches!(new_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let existing = new_parent.borrow().children.get(&new_name).cloned();
+    if let Some(existing) = existing {
+        let ex_dir = matches!(existing.borrow().kind, InodeKind::Dir);
+        let ch_dir = matches!(child.borrow().kind, InodeKind::Dir);
+        if ex_dir && !ch_dir {
+            return Err(EISDIR);
+        }
+        if !ex_dir && ch_dir {
+            return Err(ENOTDIR);
+        }
+        new_parent.borrow_mut().children.remove(&new_name);
+    }
+    old_parent.borrow_mut().children.remove(&old_name);
+    new_parent.borrow_mut().children.insert(new_name, child);
+    Ok(())
+}
 /// Where a `seek` starts from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SeekFrom {
