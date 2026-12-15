@@ -32,6 +32,15 @@ pub fn call(args: &Args) -> isize {
         }
         crate::task::yield_now();
     }
+    // Deliver the signal that woke us BEFORE restoring the blocked mask: the
+    // exit path would otherwise find it re-blocked and run the handler a
+    // syscall later, out of order with Linux. Stage the -EINTR we are about to
+    // return so the saved frame (and thus rax after the handler) is right.
+    {
+        let kf = unsafe { crate::arch::syscall::user_frame() };
+        kf.rax = (-EINTR) as u64;
+    }
+    crate::signal::deliver::deliver_now();
     proc::with(|p| p.sig.mask = old);
     -EINTR
 }

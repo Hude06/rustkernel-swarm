@@ -48,6 +48,7 @@ pub struct SigFrame {
     pub restorer: u64,
     pub siginfo: [u64; 16],
     pub gpr: [u64; 12],
+    pub rax: u64,
     pub rflags: u64,
     pub rip: u64,
     pub rsp: u64,
@@ -55,7 +56,7 @@ pub struct SigFrame {
     pub mask_valid: u64,
 }
 
-const _: () = assert!(size_of::<SigFrame>() == 272);
+const _: () = assert!(size_of::<SigFrame>() == 280);
 
 /// Map the trampoline page into the running process if it is not there yet.
 pub fn ensure_tramp() {
@@ -132,6 +133,7 @@ fn build(sig: usize, act: SigAction, code: i32, from: u32, chld_pid: u32, chld_s
     f.rflags = kf.rflags;
     f.rip = kf.rip;
     f.rsp = kf.rsp;
+    f.rax = kf.rax;
     if act.flags & SA_SIGINFO != 0 {
         fill_siginfo(&mut f, sig, code, from, chld_pid, chld_status);
     }
@@ -215,6 +217,16 @@ fn deliver_to(kf: &mut UserFrame) -> bool {
 extern "C" fn deliver_exit() {
     // SAFETY: called from syscall_entry with the running task's UserFrame at
     // the top of its kernel stack and no task switch in flight.
+    let kf = unsafe { asys::user_frame() };
+    deliver_to(kf);
+}
+
+/// Deliver a ready signal to the current task's user frame now. rt_sigsuspend
+/// uses this so the signal that woke it is delivered before it restores the
+/// blocked mask (otherwise the woken signal would stay blocked and the handler
+/// would run a syscall later, out of order).
+pub fn deliver_now() {
+    // SAFETY: the running task's UserFrame is at the top of its kernel stack.
     let kf = unsafe { asys::user_frame() };
     deliver_to(kf);
 }
@@ -312,6 +324,7 @@ pub fn sigreturn() -> isize {
     kf.rflags = f.rflags;
     kf.rip = f.rip;
     kf.rsp = f.rsp;
+    kf.rax = f.rax;
     if f.mask_valid == 1 {
         proc::with(|p| p.sig.mask = f.oldmask);
     }
@@ -322,7 +335,9 @@ pub fn sigreturn() -> isize {
             kf.rax = r as u64;
             r
         }
-        None => 0,
+        // No restart: return the saved rax so an interrupted syscall's return
+        // value (e.g. sigsuspend's -EINTR) survives the handler.
+        None => f.rax as isize,
     }
 }
 

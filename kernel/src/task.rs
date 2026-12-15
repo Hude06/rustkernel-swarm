@@ -79,6 +79,15 @@ static mut CURRENT: u32 = 0;
 static mut NEXT_PID: u32 = 1;
 /// Where the boot context's RSP goes when /init first runs (never resumed).
 static mut BOOT_RSP: usize = 0;
+/// Millisecond tick counter, incremented by the timer interrupt; the clock
+/// nanosleep/usleep deadlines are measured against it.
+static mut TICKS: u64 = 0;
+
+/// The monotonic millisecond tick count (1 tick per timer interrupt).
+pub fn ticks() -> u64 {
+    // SAFETY: single CPU; the timer interrupt is the only writer.
+    unsafe { TICKS }
+}
 
 #[allow(static_mut_refs)]
 fn tasks() -> &'static mut Vec<Box<Task>> {
@@ -136,10 +145,15 @@ pub fn set_restart(nr: u64, args: crate::syscall::Args) {
 /// One timer tick (~1 ms): count every task's ITIMER_REAL/alarm down and send
 /// SIGALRM when it reaches zero.
 pub fn tick_timers() {
+    // SAFETY: single CPU; this is the only writer of TICKS.
+    unsafe { TICKS += 1 };
     for t in tasks().iter_mut() {
         if t.timer_us > 0 {
             t.timer_us -= 1000;
             if t.timer_us == 0 {
+                crate::serial::write_bytes(b"TICK ALRM pid=");
+                let pid=t.pid; for sh in (0..32).step_by(4).rev(){crate::serial::write_byte(b"0123456789abcdef"[(( (pid as u64)>>sh)&0xf) as usize]);}
+                crate::serial::write_byte(b'\n');
                 crate::signal::deliver::send(t.pid, 14, crate::signal::deliver::SI_USER, None).ok();
             }
         }
