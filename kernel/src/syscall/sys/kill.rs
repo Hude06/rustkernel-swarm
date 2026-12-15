@@ -18,6 +18,11 @@ pub fn call(args: &Args) -> isize {
     // pid == 0 or pid == -1: our process group / all, which contains us.
     // pid < -1: process group id; only our own group exists.
     if pid == 1 || pid == 0 || pid == -1 || pid < -1 {
+        if sig > 0 && sig <= 64 {
+            // Queue it: delivery happens where the kernel acts on pending
+            // signals (rt_sigsuspend and friends).
+            crate::proc::with(|p| p.sig.pending |= crate::signal::bit(sig as usize));
+        }
         0
     } else {
         -ESRCH

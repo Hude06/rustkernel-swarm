@@ -30,6 +30,10 @@ pub enum State {
     Runnable,
     /// Exited; holds the wait status (`code << 8`, or the signal number).
     Zombie(i32),
+    /// Auto-reaped on exit (clone(2) with exit_signal 0): not waitable, not
+    /// schedulable. The task lingers (init never reaps it) but wait4/waitid
+    /// skip it, so the parent sees ECHILD.
+    Gone,
 }
 
 pub struct Task {
@@ -47,6 +51,10 @@ pub struct Task {
     pub exe: String,
     /// CLONE_CHILD_CLEARTID: zeroed when the task exits.
     pub clear_child_tid: usize,
+    /// The signal sent to the parent when this task exits (clone(2)'s low
+    /// flag bits). 0 means "no signal": the task is auto-reaped on exit and
+    /// is not waitable, as Linux's clone(2) with exit_signal 0 behaves.
+    pub exit_signal: i32,
 }
 
 impl Task {
@@ -166,6 +174,7 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         files: Box::new(files),
         exe: String::from("/init"),
         clear_child_tid: 0,
+        exit_signal: SIGCHLD as i32,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
@@ -190,6 +199,9 @@ pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
+/// SIGCHLD: the exit signal fork(2)/vfork(2) give their child (clone(2) carries
+/// it in the low flag bits instead).
+pub const SIGCHLD: u64 = 17;
 
 /// fork/vfork/clone: a new process copying the running one. Memory is copied
 /// eagerly (CLONE_VM is treated as a copy too: vfork children only exec or
@@ -226,6 +238,7 @@ pub fn fork(flags: u64, newsp: usize, ptid: usize, ctid: usize, tls: u64) -> isi
         files,
         exe: parent.exe.clone(),
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
+        exit_signal: (flags & 0xff) as i32,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
@@ -258,13 +271,25 @@ pub fn exit_current(status: i32) -> ! {
     // Close every fd now so pipe readers see EOF; memory goes when reaped
     // (its page tables are still loaded in CR3 until the switch below).
     me.files.fds = crate::fs::vfs::FdTable::new();
-    me.state = State::Zombie(status);
     let my_pid = me.pid;
+    let auto_reap = me.exit_signal == 0;
     for t in tasks().iter_mut() {
         if t.ppid == my_pid {
             t.ppid = 1;
         }
     }
+    if auto_reap {
+        // clone(2) with exit_signal 0: no signal, not waitable by the parent.
+        // Mark it Gone: wait4/waitid skip it (parent sees ECHILD) and the
+        // scheduler never picks it. It is never freed (init does not reap).
+        current().state = State::Gone;
+        match pick_next() {
+            Some(i) => switch_to(i),
+            None => crate::halt(),
+        }
+        unreachable!("a gone task is never resumed")
+    }
+    current().state = State::Zombie(status);
     match pick_next() {
         Some(i) => switch_to(i),
         None => crate::halt(), // nothing left to run
@@ -291,7 +316,7 @@ pub fn wait4(pid: i64, wstatus: usize, options: usize, rusage: usize) -> isize {
     }
     let me = current_pid();
     loop {
-        let matches = |t: &Task| t.ppid == me && (pid <= 0 || t.pid as i64 == pid);
+        let matches = |t: &Task| t.ppid == me && !matches!(t.state, State::Gone) && (pid <= 0 || t.pid as i64 == pid);
         let ts = tasks();
         if !ts.iter().any(|t| matches(t)) {
             return -ECHILD;
@@ -338,7 +363,7 @@ pub fn waitid(which: i32, upid: i32, infop: usize, options: usize, ru: usize) ->
     }
     let me = current_pid();
     loop {
-        let matches = |t: &Task| t.ppid == me && (which != 1 || t.pid as i32 == upid);
+        let matches = |t: &Task| t.ppid == me && !matches!(t.state, State::Gone) && (which != 1 || t.pid as i32 == upid);
         let ts = tasks();
         if !ts.iter().any(|t| matches(t)) {
             return -ECHILD;
@@ -397,12 +422,35 @@ fn user_strings(ptr: usize) -> Result<Vec<Vec<u8>>, isize> {
         if p == 0 {
             return Ok(out);
         }
-        let s = crate::syscall::proc::user_path(p as usize)?;
+        let s = exec_string(p as usize)?;
         total += s.len() + 1 + 8;
         if total > 2 * 1024 * 1024 {
             return Err(E2BIG);
         }
-        out.push(s.into_bytes());
+        out.push(s);
+    }
+}
+
+/// One exec argv/envp string: Linux allows up to MAX_ARG_STRLEN (32 pages);
+/// a longer single string is E2BIG, not ENAMETOOLONG.
+fn exec_string(ptr: usize) -> Result<Vec<u8>, isize> {
+    const MAX_ARG_STRLEN: usize = 32 * 4096;
+    let mut v = Vec::new();
+    let mut i = 0;
+    loop {
+        let mut b = [0u8; 1];
+        let r = crate::uaccess::copy_from_user(b.as_mut_ptr(), ptr + i, 1);
+        if r != 0 {
+            return Err(EFAULT);
+        }
+        if b[0] == 0 {
+            return Ok(v);
+        }
+        v.push(b[0]);
+        i += 1;
+        if i > MAX_ARG_STRLEN {
+            return Err(E2BIG);
+        }
     }
 }
 
@@ -431,11 +479,17 @@ pub fn execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> isize {
 
 /// Look up `path`, check it can be executed and return its bytes.
 fn read_executable(path: &str) -> Result<Vec<u8>, isize> {
-    use crate::fs::vfs::InodeKind;
     let ino = crate::syscall::proc::with(|p| {
         let full = crate::syscall::proc::absolute(p, path);
         crate::fs::vfs::resolve_e(&p.root, &full)
     })?;
+    exec_bytes(&ino)
+}
+
+/// The executable bytes of an already-resolved inode: a directory or a file
+/// without any execute bit is EACCES, as Linux reports for exec.
+fn exec_bytes(ino: &crate::fs::vfs::InodeRef) -> Result<Vec<u8>, isize> {
+    use crate::fs::vfs::InodeKind;
     let i = ino.borrow();
     match i.kind {
         InodeKind::Dir => return Err(EACCES),
@@ -448,8 +502,67 @@ fn read_executable(path: &str) -> Result<Vec<u8>, isize> {
     Ok(i.data.clone())
 }
 
+/// execveat(dfd, pathname, argv, envp, flags): like execve but the path is
+/// resolved against `dfd` (or, with AT_EMPTY_PATH and an empty pathname, the
+/// fd itself — e.g. a memfd).
+pub fn execveat(dfd: i64, path_ptr: usize, argv_ptr: usize, envp_ptr: usize, flags: u32) -> isize {
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    let pathname = match crate::syscall::proc::user_path(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return -e,
+    };
+    let argv = match user_strings(argv_ptr) {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    let envp = match user_strings(envp_ptr) {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    if flags & !AT_EMPTY_PATH != 0 {
+        return -EINVAL;
+    }
+    let (data, name) = match crate::syscall::proc::with(|p| -> Result<(Vec<u8>, String), isize> {
+        if pathname.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(ENOENT);
+            }
+            let of = p.fds.get(dfd as u32).ok_or(EBADF)?;
+            let ino = of.inode.clone();
+            return Ok((exec_bytes(&ino)?, String::from("<execveat>")));
+        }
+        if pathname.starts_with('/') {
+            let ino = crate::fs::vfs::resolve_e(&p.root, &pathname)?;
+            return Ok((exec_bytes(&ino)?, pathname));
+        }
+        if crate::syscall::proc::dirfd_is_cwd(dfd) {
+            let full = crate::syscall::proc::absolute(p, &pathname);
+            let ino = crate::fs::vfs::resolve_e(&p.root, &full)?;
+            return Ok((exec_bytes(&ino)?, full));
+        }
+        let of = p.fds.get(dfd as u32).ok_or(EBADF)?;
+        let base = of.inode.clone();
+        let ino = crate::fs::vfs::resolve_e(&base, &pathname)?;
+        Ok((exec_bytes(&ino)?, pathname))
+    }) {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    match exec_data(&data, &name, argv, &envp, 0) {
+        Ok(()) => 0,
+        Err(e) => -e,
+    }
+}
+
 fn exec_path(path: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], depth: usize) -> Result<(), isize> {
     let data = read_executable(path)?;
+    exec_data(&data, path, argv, envp, depth)
+}
+
+/// The shared body of execve/execveat once the executable bytes are in hand:
+/// expand a `#!` script, else load the ELF and switch to it. `name` becomes
+/// the new image's path.
+fn exec_data(data: &[u8], name: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], depth: usize) -> Result<(), isize> {
     if data.starts_with(b"#!") {
         if depth >= 4 {
             return Err(ELOOP);
@@ -469,7 +582,7 @@ fn exec_path(path: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], depth: usize) -> 
         if let Some(a) = arg.filter(|a| !a.is_empty()) {
             nargv.push(a.as_bytes().to_vec());
         }
-        nargv.push(path.as_bytes().to_vec());
+        nargv.push(name.as_bytes().to_vec());
         nargv.extend(argv.into_iter().skip(1));
         let interp = String::from(interp);
         return exec_path(&interp, nargv, envp, depth + 1);
@@ -480,20 +593,19 @@ fn exec_path(path: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], depth: usize) -> 
     let mut vm = crate::mm::vma::VmaSpace::new().map_err(|_| ENOMEM)?;
     let av: Vec<&[u8]> = argv.iter().map(|v| v.as_slice()).collect();
     let ev: Vec<&[u8]> = envp.iter().map(|v| v.as_slice()).collect();
-    let loaded = crate::exec::load(&mut vm, &data, &av, &ev, path.as_bytes()).map_err(|e| match e {
+    let loaded = crate::exec::load(&mut vm, &data, &av, &ev, name.as_bytes()).map_err(|e| match e {
         crate::exec::LoadError::OutOfMemory => ENOMEM,
         _ => ENOEXEC,
     })?;
-    drop(data);
     // Point of no return: switch to the new image.
     let t = current();
     vm.space().activate();
-    t.mem.exec_replace(vm, loaded.image_end, path);
+    t.mem.exec_replace(vm, loaded.image_end, name);
     crate::mm::vma::set_current_ptr(&mut t.mem.vm);
     for fd in t.files.fds.cloexec_fds() {
         t.files.fds.close(fd);
     }
-    t.exe = String::from(path);
+    t.exe = String::from(name);
     t.clear_child_tid = 0;
     t.fs_base = 0;
     asys::write_fs_base(0);
