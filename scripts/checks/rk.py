@@ -556,7 +556,7 @@ def libc_static():
     seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
     src = libc_program(seed)
     prog = TMP / "libc-prog"
-    subprocess.run([cc(), "-static", "-O1", "-o", str(prog), "-"], input=src, text=True, check=True)
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
     init = build_program("exec_prog.c")
     extra = [("bin", S_IFDIR | 0o755, None, None),
              ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
