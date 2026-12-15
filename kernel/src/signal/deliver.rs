@@ -55,7 +55,7 @@ pub struct SigFrame {
     pub mask_valid: u64,
 }
 
-const _: () = assert!(size_of::<SigFrame>() == 264);
+const _: () = assert!(size_of::<SigFrame>() == 272);
 
 /// Map the trampoline page into the running process if it is not there yet.
 pub fn ensure_tramp() {
@@ -70,6 +70,9 @@ pub fn ensure_tramp() {
 
 /// The lowest pending, unblocked signal number, or None.
 fn pick() -> Option<usize> {
+    if crate::task::current_pid() == 0 {
+        return None; // no task yet (boot self-tests)
+    }
     proc::with(|p| {
         let ready = p.sig.pending & !p.sig.mask;
         if ready == 0 {

@@ -3,7 +3,7 @@
 //! Reports the remaining ITIMER_REAL value (interval always 0); the other
 //! timers are accepted and read as zero.
 
-use crate::syscall::errno::EINVAL;
+use crate::syscall::errno::{EFAULT, EINVAL};
 use crate::syscall::Args;
 use crate::uaccess;
 

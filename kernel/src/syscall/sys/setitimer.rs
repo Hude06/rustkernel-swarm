@@ -4,7 +4,7 @@
 //! old value/interval go to `old`. ITIMER_VIRTUAL/PROF are accepted and never
 //! fire (this kernel has no user-mode timer).
 
-use crate::syscall::errno::EINVAL;
+use crate::syscall::errno::{EFAULT, EINVAL};
 use crate::syscall::Args;
 use crate::uaccess;
 

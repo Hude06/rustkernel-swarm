@@ -83,7 +83,7 @@ isr_stubs:
 );
 
 extern "C" {
-    /// Entry stubs for vectors 0-32, in vector order (32 = the PIT timer).
+    /// Entry stubs for vectors 0-31, in vector order.
     static isr_stubs: [u64; 33];
 }
 
@@ -172,6 +172,7 @@ pub(super) fn init() {
         }
         let ptr = DescriptorPointer { limit: (size_of::<[Gate; 256]>() - 1) as u16, base: idt as u64 };
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
+
     }
 }
 
@@ -231,6 +232,19 @@ fn cr2() -> u64 {
 fn timer_irq(f: &mut Frame) {
     // SAFETY: writing the 8259's end-of-interrupt bit; we are in the handler.
     unsafe { asm!("out 0x20, al", in("al") 0x20u8, options(nomem, nostack, preserves_flags)) };
+    if crate::task::current_pid() == 0 {
+        return; // no task yet (boot self-tests)
+    }
+    // Like the page-fault path: the CPU may push the TSS GDT slots (0x33/0x2b)
+    // instead of the real user segments; normalize before iretq.
+    if f.cs & 3 == 3 {
+        if f.cs != USER_CS as u64 {
+            f.cs = USER_CS as u64;
+        }
+        if f.ss != USER_DS as u64 {
+            f.ss = USER_DS as u64;
+        }
+    }
     crate::task::tick_timers();
     if f.cs & 3 == 3 {
         crate::signal::deliver::deliver_isr(f);
@@ -245,9 +259,16 @@ pub fn timer_init() {
         asm!("out 0x43, al", in("al") 0x36u8, options(nomem, nostack, preserves_flags)); // ch0, lo/hi, mode 3, binary
         asm!("out 0x40, al", in("al") 169u8, options(nomem, nostack, preserves_flags)); // 1193 low  (1193182/1000)
         asm!("out 0x40, al", in("al") 4u8, options(nomem, nostack, preserves_flags)); //   1193 high
-        let mut m: u8 = 0xff;
-        asm!("in al, 0x21", out("al") m, options(nomem, nostack, preserves_flags));
-        asm!("out 0x21, al", in("al") m & !1u8, options(nomem, nostack, preserves_flags)); // unmask IRQ0
+        // Explicit ICW sequence: master base 0x20, slave base 0x28, 8086 mode.
+        asm!("out 0x20, al", in("al") 0x11u8, options(nomem, nostack, preserves_flags));
+        asm!("out 0x21, al", in("al") 0x20u8, options(nomem, nostack, preserves_flags));
+        asm!("out 0x21, al", in("al") 0x04u8, options(nomem, nostack, preserves_flags));
+        asm!("out 0x21, al", in("al") 0x01u8, options(nomem, nostack, preserves_flags));
+        asm!("out 0xa1, al", in("al") 0x11u8, options(nomem, nostack, preserves_flags));
+        asm!("out 0xa1, al", in("al") 0x28u8, options(nomem, nostack, preserves_flags));
+        asm!("out 0xa1, al", in("al") 0x02u8, options(nomem, nostack, preserves_flags));
+        asm!("out 0xa1, al", in("al") 0x01u8, options(nomem, nostack, preserves_flags));
+        asm!("out 0x21, al", in("al") 0xfeu8, options(nomem, nostack, preserves_flags)); // unmask IRQ0 only
         asm!("out 0xa1, al", in("al") 0xffu8, options(nomem, nostack, preserves_flags));
     }
 }
