@@ -77,7 +77,8 @@ impl Task {
 }
 
 static mut TASKS: Vec<Box<Task>> = Vec::new();
-/// Pid of the running task (0 before /init).
+/// Tid of the running task (0 before /init). Threads share a pid but not a
+/// tid, so the scheduler tracks the running task by tid.
 static mut CURRENT: u32 = 0;
 static mut NEXT_PID: u32 = 1;
 /// Where the boot context's RSP goes when /init first runs (never resumed).
@@ -93,16 +94,27 @@ fn index_of(pid: u32) -> Option<usize> {
     tasks().iter().position(|t| t.pid == pid)
 }
 
-/// The running task's pid (Linux's tgid; also its tid for a single-threaded
-/// process).
-pub fn current_pid() -> u32 {
+/// The index of the task with this tid (unique; threads share a pid/tgid but
+/// not a tid). The scheduler tracks the running task by tid.
+fn index_of_tid(tid: u32) -> Option<usize> {
+    tasks().iter().position(|t| t.tid == tid)
+}
+
+/// The running task's tid (what CURRENT stores). SAFETY: single CPU.
+fn cur_tid() -> u32 {
     // SAFETY: plain read on a single CPU.
     unsafe { CURRENT }
 }
 
+/// The running task's pid (Linux's tgid; also its tid for a single-threaded
+/// process).
+pub fn current_pid() -> u32 {
+    current().pid
+}
+
 /// The running task's tid (Linux's gettid).
 pub fn current_tid() -> u32 {
-    current().tid
+    cur_tid()
 }
 
 /// Is there a live task with this tid in this thread group? (tgkill's lookup.)
@@ -113,7 +125,7 @@ pub fn task_exists(tid: u32, tgid: u32) -> bool {
 
 /// The running task.
 pub fn current() -> &'static mut Task {
-    let i = index_of(current_pid()).expect("no current task");
+    let i = index_of_tid(cur_tid()).expect("no current task");
     &mut tasks()[i]
 }
 
@@ -203,12 +215,12 @@ fn install(next: &mut Task) {
     next.fpu.restore();
     asys::write_fs_base(next.fs_base);
     // SAFETY: single CPU.
-    unsafe { CURRENT = next.pid };
+    unsafe { CURRENT = next.tid };
 }
 
 /// Switch from the running task (if any) to the task at index `ni`.
 fn switch_to(ni: usize) {
-    let save: *mut usize = match index_of(current_pid()) {
+    let save: *mut usize = match index_of_tid(cur_tid()) {
         Some(ci) => {
             if ci == ni {
                 return;
@@ -235,7 +247,7 @@ fn pick_next() -> Option<usize> {
     let ts = tasks();
     let n = ts.len();
     let now = ticks();
-    let start = index_of(current_pid()).map_or(0, |i| i + 1);
+    let start = index_of_tid(cur_tid()).map_or(0, |i| i + 1);
     (0..n)
         .map(|k| (start + k) % n)
         .find(|&i| ts[i].state == State::Runnable && ts[i].sleep_ticks <= now)
