@@ -22,7 +22,9 @@ pub const TSS_SEL: u16 = 0x28;
 /// IST slot for the double-fault handler (1-based, as the IDT encodes it).
 pub const IST_DOUBLE_FAULT: u8 = 1;
 
-const STACK_SIZE: usize = 16 * 1024;
+/// 64 KiB: syscalls run on the ring-0 stack too (see arch/syscall.rs), and
+/// path walks, BTreeMap updates and formatting nest deeper than 16 KiB allows.
+const STACK_SIZE: usize = 64 * 1024;
 
 #[repr(C, align(16))]
 struct Stack([u8; STACK_SIZE]);
@@ -85,6 +87,12 @@ struct DescriptorPointer {
 
 fn stack_top(s: *const Stack) -> u64 {
     s as u64 + STACK_SIZE as u64
+}
+
+/// Top of the ring-0 stack (TSS.rsp0): where `syscall_entry` switches to,
+/// since `syscall`, unlike an interrupt from ring 3, does not load RSP.
+pub fn ring0_stack_top() -> u64 {
+    stack_top(&raw const RING0_STACK)
 }
 
 /// The two GDT slots of a 64-bit available-TSS descriptor.

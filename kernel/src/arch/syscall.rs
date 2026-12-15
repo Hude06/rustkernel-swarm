@@ -24,9 +24,13 @@ const EFER_LMA: u64 = 1 << 11;
 const IA32_STAR: u32 = 0xc000_0081;
 /// IA32_LSTAR: the 64-bit entry point for `syscall`.
 const IA32_LSTAR: u32 = 0xc000_0082;
-/// IA32_FMASK: RFLAGS bits cleared on `syscall` entry (IF).
+/// IA32_FMASK: RFLAGS bits cleared on `syscall` entry (IF, TF, DF, NT, AC).
 const IA32_FMASK: u32 = 0xc000_0084;
 const RFLAGS_IF: u64 = 1 << 9;
+const RFLAGS_TF: u64 = 1 << 8;
+const RFLAGS_DF: u64 = 1 << 10;
+const RFLAGS_NT: u64 = 1 << 14;
+const RFLAGS_AC: u64 = 1 << 18;
 
 /// STAR layout for our GDT (kernel CS 0x08, kernel DS 0x10, user data 0x18,
 /// user code 0x20):
@@ -42,10 +46,16 @@ global_asm!(
     .global syscall_entry
     .type syscall_entry, @function
 syscall_entry:
-    /* The CPU has already: RIP<-RCX, RFLAGS<-R11 & ~FMASK, RSP<-TSS.RSP0,
-       CS/SS<-STAR. RCX holds the user RIP, R11 the user RFLAGS. Build a
-       uniform frame, call dispatch, restore, and sysret. The six argument
-       registers are pushed so they form a contiguous Args block (a0 lowest). */
+    /* The CPU has already: RCX<-RIP, R11<-RFLAGS, RFLAGS &= ~FMASK (IF
+       clear), CS/SS<-STAR. It does NOT switch stacks: RSP is still the user
+       stack. Park the user RSP, move to the ring-0 stack (single CPU, IF
+       off, so one scratch slot is enough), and keep the user RSP at the top
+       of the frame. Then build a uniform frame, call dispatch, restore, and
+       sysret. The six argument registers are pushed so they form a
+       contiguous Args block (a0 lowest). */
+    mov [rip + {user_rsp}], rsp
+    mov rsp, [rip + {kstack_top}]
+    push qword ptr [rip + {user_rsp}]  /* user RSP           */
     push rax            /* nr                                */
     push rcx            /* user RIP                          */
     push r11            /* user RFLAGS                       */
@@ -85,10 +95,21 @@ syscall_entry:
     pop r11            /* user RFLAGS */
     pop rcx            /* user RIP    */
     pop rax            /* return value */
+    pop rsp            /* user RSP     */
     sysretq
     "#,
     dispatch = sym crate::syscall::table::dispatch,
+    user_rsp = sym SYSCALL_USER_RSP,
+    kstack_top = sym SYSCALL_KSTACK_TOP,
 );
+
+/// Scratch slot for the user RSP between `syscall` and the switch to the
+/// ring-0 stack. Only touched by `syscall_entry`, with IF clear.
+#[no_mangle]
+static mut SYSCALL_USER_RSP: u64 = 0;
+/// The stack `syscall_entry` runs dispatch on (the TSS rsp0 stack), set by `init`.
+#[no_mangle]
+static mut SYSCALL_KSTACK_TOP: u64 = 0;
 
 extern "C" {
     /// The `syscall` entry stub (address goes into IA32_LSTAR).
@@ -120,7 +141,12 @@ pub fn init() {
     wrmsr(IA32_EFER, efer | EFER_SCE | EFER_LMA);
     wrmsr(IA32_STAR, STAR_VALUE);
     wrmsr(IA32_LSTAR, &raw const syscall_entry as u64);
-    wrmsr(IA32_FMASK, RFLAGS_IF);
+    // Clear IF, and like Linux also TF, DF, NT and AC: the kernel's Rust code
+    // assumes DF=0 (rep movs/stos) and must not single-step or alignment-check.
+    wrmsr(IA32_FMASK, RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_NT | RFLAGS_AC);
+    // SAFETY: written once here, before the first `syscall`; read only by
+    // `syscall_entry`.
+    unsafe { SYSCALL_KSTACK_TOP = super::gdt::ring0_stack_top() };
     // The IDT has no gates for external interrupts yet. Mask both PICs so the
     // ring-3 self-test can run with IF set without a spurious interrupt hitting
     // an empty gate and double-faulting.

@@ -11,6 +11,7 @@
 
 use crate::mm::frame::{alloc_frame, dealloc_frame, FRAME_SIZE};
 use crate::mm::pagetable::{AddressSpace, PageFlags};
+use crate::mm::phys_to_virt;
 
 // ELF64 header and program header fields we need.
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -127,18 +128,18 @@ pub fn load(aspace: &mut AddressSpace, data: &[u8], argv0: &str) -> Result<Loade
             let frame = alloc_frame().ok_or(LoadError::OutOfMemory)?;
             // Zero the frame first: the part past p_filesz (bss) must be zero,
             // and a fresh frame is not guaranteed to be.
-            unsafe { core::ptr::write_bytes(frame.addr() as *mut u8, 0, FRAME_SIZE) };
+            unsafe { core::ptr::write_bytes(phys_to_virt(frame.addr()) as *mut u8, 0, FRAME_SIZE) };
             let copy_from = p_offset + va.wrapping_sub(p_vaddr);
             if va + FRAME_SIZE <= p_vaddr + p_filesz && copy_from + FRAME_SIZE <= data.len() {
                 unsafe {
-                    core::ptr::copy_nonoverlapping(data[copy_from..].as_ptr(), frame.addr() as *mut u8, FRAME_SIZE);
+                    core::ptr::copy_nonoverlapping(data[copy_from..].as_ptr(), phys_to_virt(frame.addr()) as *mut u8, FRAME_SIZE);
                 }
             } else {
                 // Partial or bss page: copy what exists, leave the rest zero.
                 let have = (p_vaddr + p_filesz).saturating_sub(va).min(FRAME_SIZE);
                 if have > 0 && copy_from + have <= data.len() {
                     unsafe {
-                        core::ptr::copy_nonoverlapping(data[copy_from..].as_ptr(), frame.addr() as *mut u8, have);
+                        core::ptr::copy_nonoverlapping(data[copy_from..].as_ptr(), phys_to_virt(frame.addr()) as *mut u8, have);
                     }
                 }
             }
@@ -172,7 +173,7 @@ pub fn load(aspace: &mut AddressSpace, data: &[u8], argv0: &str) -> Result<Loade
     let mut va = start;
     while va < end {
         let frame = alloc_frame().ok_or(LoadError::OutOfMemory)?;
-        unsafe { core::ptr::write_bytes(frame.addr() as *mut u8, 0, FRAME_SIZE) };
+        unsafe { core::ptr::write_bytes(phys_to_virt(frame.addr()) as *mut u8, 0, FRAME_SIZE) };
         if aspace.map_page(va, frame, PageFlags::READ_WRITE).is_err() {
             dealloc_frame(frame);
             return Err(LoadError::OutOfMemory);

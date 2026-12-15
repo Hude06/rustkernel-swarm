@@ -13,6 +13,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub mod tty;
 pub mod vfs;
 pub mod xattr;
 
