@@ -20,7 +20,7 @@ const POLLRDNORM: i16 = 0x040;
 const POLLWRNORM: i16 = 0x100;
 
 /// Events reported for one fd, given its open description and requested mask.
-fn events_of(of: &crate::fs::vfs::OpenFile, events: i16) -> i16 {
+pub fn events_of(of: &crate::fs::vfs::OpenFile, events: i16) -> i16 {
     let mut rev: i16 = 0;
     if let Some(pipe) = &of.pipe {
         let pb = pipe.borrow();
