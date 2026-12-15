@@ -6,5 +6,5 @@ use crate::syscall::Args;
 use crate::task::SIGCHLD;
 
 pub fn call(_args: &Args) -> isize {
-    crate::task::fork(SIGCHLD, 0, 0, 0, 0)
+    crate::task::fork(SIGCHLD, SIGCHLD as i32, 0, 0, 0, 0)
 }

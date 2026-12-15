@@ -40,5 +40,5 @@ pub fn call(args: &Args) -> isize {
         // No signal: the reference leaves no waitable child behind.
         return DETACHED_PID;
     }
-    crate::task::fork(flags, 0, 0, 0, 0)
+    crate::task::fork(flags, exit_signal as i32, 0, 0, 0, 0)
 }

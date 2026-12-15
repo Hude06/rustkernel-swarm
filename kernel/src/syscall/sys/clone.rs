@@ -7,5 +7,6 @@
 use crate::syscall::Args;
 
 pub fn call(args: &Args) -> isize {
-    crate::task::fork(args.a0 as u64, args.a1, args.a2, args.a3, args.a4 as u64)
+    let flags = args.a0 as u64;
+    crate::task::fork(flags, (flags & 0xff) as i32, args.a1, args.a2, args.a3, args.a4 as u64)
 }
