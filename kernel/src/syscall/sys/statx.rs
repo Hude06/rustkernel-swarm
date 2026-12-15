@@ -13,7 +13,7 @@ use crate::uaccess;
 const STATX_RESULT_MASK: u32 = 0x17ff;
 
 pub fn call(args: &Args) -> isize {
-    let dirfd = args.a0 as i64;
+    let dirfd = args.a0 as i32 as i64;
     let path = match at::user_path(args.a1) {
         Ok(s) => s,
         Err(e) => return -e,

@@ -1,13 +1,13 @@
 //! openat(2), x86-64 syscall 257. Linux: https://man7.org/linux/man-pages/man2/openat.2.html
 
 use crate::fs::vfs::{self, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_TRUNC};
-use crate::syscall::{errno::*, proc, Args};
+use crate::syscall::{at, errno::*, proc, Args};
 
 /// Flags Linux's openat rejects with EINVAL.
 const VALID_FLAGS: u32 = O_CREAT | O_EXCL | O_TRUNC | 0o1 | 0o2 | 0o4000 | 0o2000 | 0o2000000 | 0o200000 | O_NOFOLLOW;
 
 pub fn call(args: &Args) -> isize {
-    call_at(args.a0 as i64, args.a1, args.a2 as u32, args.a3 as u32)
+    call_at(args.a0 as i32 as i64, args.a1, args.a2 as u32, args.a3 as u32)
 }
 
 /// openat with explicit dirfd/flags/mode; used by creat(2).
@@ -21,21 +21,8 @@ pub fn call_at(dirfd: i64, path_ptr: usize, flags: u32, mode: u32) -> isize {
     let path = match proc::user_path(path_ptr) {
         Ok(s) => s,
         Err(e) => return e,
-    };
-    proc::with(|p| -> Result<isize, isize> {
-        if path.is_empty() {
-            return Err(ENOENT);
-        }
-        let full = if path.starts_with('/') {
-            path.clone()
-        } else {
-            let mut s = p.cwd.clone();
-            if !s.ends_with('/') {
-                s.push('/');
-            }
-            s.push_str(&path);
-            s
-        };
+    };    proc::with(|p| -> Result<isize, isize> {
+        let full = at::abs_path(p, dirfd, &path)?;
         let excl = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
         // O_CREAT|O_EXCL never follows the final component: any entry there,
         // even a dangling or looping symlink, is EEXIST.
