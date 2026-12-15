@@ -326,12 +326,13 @@ GEN(getdents) {
         for (i64 off = 0; got > 0 && off < got;) {
             u8 *e = buf + off;
             unsigned short reclen = *(unsigned short *)(e + 16);
-            const char *nm = (const char *)(e + 19);
+            /* legacy linux_dirent has no d_type: d_name starts at 18. */
+            const char *nm = (const char *)(e + 18);
             int dot = nm[0] == '.' && (!nm[1] || (nm[1] == '.' && !nm[2]));
             if (!dot && cnt < 64) {
                 size_t L = strlen_(nm); if (L > 39) L = 39;
                 for (size_t j = 0; j < L; j++) names[cnt][j] = nm[j];
-                names[cnt][L] = 0; types[cnt] = e[18]; cnt++;
+                names[cnt][L] = 0; types[cnt] = 0; cnt++;
             }
             if (!reclen) break;
             off += reclen;
@@ -346,7 +347,7 @@ GEN(getdents) {
                     u8 tt = types[a]; types[a] = types[b]; types[b] = tt;
                 }
             }
-        for (int a = 0; a < cnt; a++) { puts_("  "); puts_(names[a]); puts_(" type="); putu(types[a]); putc_('\n'); }
+        for (int a = 0; a < cnt; a++) { puts_("  "); puts_(names[a]); putc_('\n'); }
         sc1(NR_close, fd);
     }
     show("getdents(77)", sc3(MT_NR_getdents, 77, (u8[144]){0}, 100));
