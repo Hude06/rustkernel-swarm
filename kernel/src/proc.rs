@@ -72,6 +72,9 @@ pub struct Proc {
     pub traced: bool,
     /// Nice value (getpriority/setpriority); 0 at boot, priority = 20 - nice.
     pub nice: i32,
+    /// Local Descriptor Table (modify_ldt): LDT_ENTRIES 16-byte user_descs,
+    /// lazily allocated (empty until first modify_ldt). Zeroed = empty entries.
+    pub ldt: Vec<u8>,
 }
 
 /// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
@@ -175,6 +178,7 @@ impl Proc {
             seccomp: Vec::new(),
             traced: false,
             nice: 0,
+            ldt: Vec::new(),
         }
     }
 
