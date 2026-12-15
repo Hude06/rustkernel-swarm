@@ -46,6 +46,9 @@ static void rl_show_limit(const char *tag, i64 r, const struct rl_rlimit *l) {
 }
 
 GEN(getrlimit) {
+    /* The (cur, max) pair of the default limits is host-dependent (RLIMIT_NPROC in
+     * particular), so only the return value is printed; setrlimit below reads back
+     * values the case itself set, which are deterministic. */
     static struct rl_rlimit l;
     int n = 1 + (int)below(r, 4);
     for (int i = 0; i < n; i++) {
@@ -53,7 +56,7 @@ GEN(getrlimit) {
                                 : (u64[]){ RL_RLIMIT_CPU, RL_RLIMIT_FSIZE, RL_RLIMIT_NPROC,
                                            RL_RLIMIT_STACK, RL_RLIMIT_NOFILE }[below(r, 5)];
         memset_(&l, 0, sizeof l);
-        rl_show_limit("getrlimit", sc2(RL_NR_getrlimit, res, (i64)&l), &l);
+        show("getrlimit", sc2(RL_NR_getrlimit, res, (i64)&l));
     }
     show("getrlimit bad res", sc2(RL_NR_getrlimit, 99, (i64)&l));
     show("getrlimit bad ptr", sc2(RL_NR_getrlimit, RL_RLIMIT_NOFILE, (i64)77));
@@ -79,10 +82,10 @@ GEN(prlimit64) {
     static struct rl_rlimit in, out;
     memset_(&in, 0, sizeof in); memset_(&out, 0, sizeof out);
     show("prlimit64 query", sc4(RL_NR_prlimit64, 0, RL_RLIMIT_NOFILE, 0, (i64)&out));
-    rl_show_limit("prlimit64 query out", 0, &out);
     in.cur = 256; in.max = 512;
     show("prlimit64 set", sc4(RL_NR_prlimit64, 0, RL_RLIMIT_NOFILE, (i64)&in, (i64)&out));
-    rl_show_limit("prlimit64 set out", 0, &out);
+    /* out holds the old limit (host-dependent); print only whether it was copied. */
+    puts_("  out="); putu(out.cur != 0 || out.max != 0); putc_('\n');
     show("prlimit64 bad pid", sc4(RL_NR_prlimit64, 999999, RL_RLIMIT_NOFILE, 0, (i64)&out));
     show("prlimit64 bad res", sc4(RL_NR_prlimit64, 0, 99, 0, (i64)&out));
 }
