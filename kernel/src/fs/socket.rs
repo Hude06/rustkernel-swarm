@@ -13,6 +13,7 @@ use core::cell::RefCell;
 pub const AF_UNIX: u32 = 1;
 pub const AF_INET: u32 = 2;
 pub const SOCK_STREAM: u32 = 1;
+pub const SOCK_DGRAM: u32 = 2;
 pub const SOCK_CLOEXEC: u32 = 0x80000;
 pub const SOL_SOCKET: u32 = 1;
 pub const SO_REUSEADDR: u32 = 2;
@@ -29,14 +30,20 @@ pub struct Socket {
     pub stype: u32,
     /// The bound unix address bytes (sun_path area, leading NUL for abstract).
     pub path: Option<Vec<u8>>,
+    /// The bound inet address: port (big endian) then the 4 address bytes.
+    pub laddr: Option<[u8; 6]>,
     pub listening: bool,
     pub peer: Option<Rc<RefCell<Socket>>>,
     /// Bytes waiting to be read by this socket.
     pub rx: Vec<u8>,
+    /// UDP datagrams waiting, each with its sender's address.
+    pub dgrams: Vec<(Vec<u8>, [u8; 6])>,
     /// Connections completed by `connect`, waiting for `accept`.
     pub backlog: Vec<Rc<RefCell<Socket>>>,
     /// Bit 0: read half shut, bit 1: write half shut.
     pub shutdown: u8,
+    /// The peer's last fd closed: reads drain to EOF, writes get EPIPE.
+    pub peer_closed: bool,
     pub reuseaddr: bool,
 }
 
@@ -46,11 +53,14 @@ impl Socket {
             domain,
             stype,
             path: None,
+            laddr: None,
             listening: false,
             peer: None,
             rx: Vec::new(),
+            dgrams: Vec::new(),
             backlog: Vec::new(),
             shutdown: 0,
+            peer_closed: false,
             reuseaddr: false,
         }
     }
@@ -63,6 +73,9 @@ impl Socket {
         };
         let mut pp = peer.borrow_mut();
         if pp.shutdown & 1 != 0 {
+            return Err(crate::syscall::errno::EPIPE);
+        }
+        if pp.peer_closed {
             return Err(crate::syscall::errno::EPIPE);
         }
         let room = SOCK_BUF.saturating_sub(pp.rx.len());
@@ -138,6 +151,55 @@ pub struct MsgHdr {
 pub struct IoVec {
     pub base: u64,
     pub len: u64,
+}
+
+/// Bound inet ports -> the socket, for `connect`/`sendto` lookup. The port is
+/// the big-endian port bytes of the bound `sockaddr_in`. Single-tasked kernel:
+/// a plain static map is enough.
+static mut INET_BOUND: Option<alloc::collections::BTreeMap<[u8; 2], SockRef>> = None;
+
+fn inet_bound() -> &'static mut alloc::collections::BTreeMap<[u8; 2], SockRef> {
+    // SAFETY: single CPU; only syscalls touch this.
+    unsafe {
+        INET_BOUND.get_or_insert_with(alloc::collections::BTreeMap::new)
+    }
+}
+
+/// Register `s` under inet port bytes `port` (replacing any previous owner).
+pub fn bind_inet(port: [u8; 2], s: SockRef) {
+    inet_bound().insert(port, s);
+}
+
+/// Drop a binding (called when a bound socket's fd closes).
+pub fn unbind_inet(port: &[u8; 2], s: &SockRef) {
+    if let Some(m) = unsafe { INET_BOUND.as_mut() } {
+        if m.get(port).map_or(false, |v| Rc::ptr_eq(v, s)) {
+            m.remove(port);
+        }
+    }
+}
+
+/// The socket bound to inet port bytes `port`, if any.
+pub fn lookup_inet(port: &[u8; 2]) -> Option<SockRef> {
+    unsafe { INET_BOUND.as_ref() }.and_then(|m| m.get(port).cloned())
+}
+
+/// close(2) on a socket fd: drop its binding and tell its peer, so the peer's
+/// reads drain to EOF and its writes get EPIPE, as Linux does.
+pub fn close_sock(s: &SockRef) {
+    let (laddr, path, peer) = {
+        let s = s.borrow();
+        (s.laddr, s.path.clone(), s.peer.clone())
+    };
+    if let Some(p) = laddr {
+        unbind_inet(&[p[0], p[1]], s);
+    }
+    if let Some(p) = path {
+        unbind_path(&p);
+    }
+    if let Some(peer) = peer {
+        peer.borrow_mut().peer_closed = true;
+    }
 }
 
 

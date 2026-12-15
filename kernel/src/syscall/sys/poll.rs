@@ -45,6 +45,19 @@ pub fn events_of(of: &crate::fs::vfs::OpenFile, events: i16) -> i16 {
                 rev |= POLLHUP;
             }
         }
+    } else if let Some(sk) = &of.sock {
+        // Sockets: readable once data or a datagram is buffered; once the
+        // peer closed, Linux reports POLLIN|POLLERR|POLLHUP; otherwise always
+        // writable.
+        let s = sk.borrow();
+        if !s.rx.is_empty() || !s.dgrams.is_empty() {
+            rev |= POLLIN | POLLRDNORM;
+        }
+        if s.peer_closed {
+            rev |= POLLIN | POLLERR | POLLHUP;
+        } else {
+            rev |= POLLOUT | POLLWRNORM;
+        }
     } else {
         // Regular files and char devices: honour the requested events.
         if of.flags & 3 != O_WRONLY && events & POLLIN != 0 {
