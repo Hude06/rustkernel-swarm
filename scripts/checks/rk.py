@@ -1126,6 +1126,199 @@ def libc_dynamic():
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
+def procfs_program(seed):
+    """A C source for milestone procfs, generated from the seed. Reads
+    /proc/self/* (comm, cmdline, stat state/threads, status Name/Uid/Gid/
+    Threads, exe/cwd/fd readlinks, sorted self dir), forks a named child and
+    reads /proc/<pid>/comm and its state, then lists /sys. Only stable values
+    are printed: no pids, addresses, times or dates."""
+    import random
+    r = random.Random(seed)
+    child_name = r.choice(["pchild", "psleeper", "pworker", "pchildx"])
+    nap_ms = 150 + r.randrange(4) * 50
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/mount.h>
+#include <time.h>
+#include <sys/wait.h>
+
+#define CHILD_NAME "{child_name}"
+#define NAP_MS {nap_ms}
+
+static int cmp_str(const void *a, const void *b) {{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}}
+
+static void read_small(const char *path, char *out, size_t n) {{
+    out[0] = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {{ snprintf(out, n, "<open-failed>"); return; }}
+    ssize_t k = read(fd, out, n - 1);
+    close(fd);
+    if (k < 0) k = 0;
+    out[k] = 0;
+}}
+
+static void rlink(const char *path, char *out, size_t n) {{
+    ssize_t k = readlink(path, out, n - 1);
+    if (k < 0) {{ snprintf(out, n, "<readlink-failed>"); return; }}
+    out[k] = 0;
+}}
+
+int main(void) {{
+    char buf[512];
+    /* The initramfs has no /proc or /sys mounted; mount them here so the same
+     * program works on Linux and rustkernel. The kernel must support mounting
+     * procfs and sysfs to pass this milestone. */
+    mount("proc", "/proc", "proc", 0, NULL);
+    mount("sysfs", "/sys", "sysfs", 0, NULL);
+    /* P: /proc/self basics */
+    read_small("/proc/self/comm", buf, sizeof buf);
+    buf[strcspn(buf, "\\n")] = 0;
+    printf("P comm %s\\n", buf);
+    read_small("/proc/self/cmdline", buf, sizeof buf);
+    for (char *p = buf; *p; p++) if (*p == 0) *p = ' ';
+    printf("P cmdline %s\\n", buf);
+    read_small("/proc/self/stat", buf, sizeof buf);
+    {{ /* state = field after last ')'; threads = field 20 */
+        char *sp = strrchr(buf, ')');
+        char state = '?', threads = '?';
+        if (sp) {{
+            sp += 2; /* "S " */
+            state = *sp;
+            int field = 3; /* state is field 3 */
+            for (char *q = sp; *q; q++) {{
+                if (*q == ' ') field++;
+                if (field == 20 && *q != ' ') {{ threads = *q; break; }}
+            }}
+        }}
+        printf("P stat state=%c threads=%c\\n", state, threads);
+    }}
+    {{ /* status: Name/Uid/Gid/Threads lines */
+        FILE *f = fopen("/proc/self/status", "r");
+        if (!f) printf("P status open-failed\\n");
+        else {{
+            char line[256];
+            while (fgets(line, sizeof line, f)) {{
+                if (!strncmp(line, "Name:", 5) || !strncmp(line, "Uid:", 4) ||
+                    !strncmp(line, "Gid:", 4) || !strncmp(line, "Threads:", 8))
+                    fputs(line, stdout);
+            }}
+            fclose(f);
+        }}
+    }}
+    rlink("/proc/self/exe", buf, sizeof buf); printf("P exe %s\\n", buf);
+    rlink("/proc/self/cwd", buf, sizeof buf); printf("P cwd %s\\n", buf);
+    rlink("/proc/self/fd/1", buf, sizeof buf); printf("P fd1 %s\\n", buf);
+    {{ /* sorted listing of /proc/self */
+        DIR *d = opendir("/proc/self");
+        if (!d) printf("P selfdir open-failed\\n");
+        else {{
+            char *names[64]; int n = 0;
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL && n < 64) names[n++] = strdup(e->d_name);
+            closedir(d);
+            qsort(names, n, sizeof(char *), cmp_str);
+            printf("P selfdir");
+            for (int i = 0; i < n; i++) printf(" %s", names[i]);
+            printf("\\n");
+        }}
+    }}
+    /* Q: a named child, read through /proc/<pid> */
+    int qpipe[2];
+    if (pipe(qpipe) != 0) return 96;
+    pid_t p = fork();
+    if (p == 0) {{
+        close(qpipe[0]);
+        prctl(PR_SET_NAME, CHILD_NAME, 0, 0, 0);
+        struct timespec ts = {{ NAP_MS / 1000, (NAP_MS % 1000) * 1000000L }};
+        nanosleep(&ts, NULL);
+        char c = 'k';
+        ssize_t w = write(qpipe[1], &c, 1);
+        (void)w;
+        close(qpipe[1]);
+        for (;;) pause(); /* stay alive and sleeping until the parent kills us */
+    }}
+    close(qpipe[1]);
+    {{ char c; ssize_t n = read(qpipe[0], &c, 1); (void)n; }}
+    close(qpipe[0]);
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/comm", (int)p);
+    read_small(path, buf, sizeof buf);
+    buf[strcspn(buf, "\\n")] = 0;
+    printf("Q childcomm %s\\n", buf);
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)p);
+    /* The child writes the pipe then calls pause(); poll its state until it is
+     * observably S so the printed state is deterministic on both sides. */
+    char cstate = '?';
+    for (int tries = 0; tries < 400; tries++) {{
+        read_small(path, buf, sizeof buf);
+        char *sp = strrchr(buf, ')');
+        cstate = sp ? *(sp + 2) : '?';
+        if (cstate == 'S') break;
+        struct timespec ts = {{ 0, 5 * 1000000L }};
+        nanosleep(&ts, NULL);
+    }}
+    printf("Q childstate %c\\n", cstate);
+    int status;
+    kill(p, SIGKILL);
+    wait4(p, &status, 0, NULL);
+    /* R: /sys basics */
+    {{
+        DIR *d = opendir("/sys");
+        if (!d) printf("R sysdir open-failed\\n");
+        else {{
+            char *names[32]; int n = 0;
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL && n < 32) names[n++] = strdup(e->d_name);
+            closedir(d);
+            qsort(names, n, sizeof(char *), cmp_str);
+            printf("R sysdir");
+            for (int i = 0; i < n; i++) printf(" %s", names[i]);
+            printf("\\n");
+        }}
+    }}
+    printf("Z done\\n");
+    return 0;
+}}
+'''
+
+
+@milestone
+def procfs():
+    """A seeded glibc-static program reads /proc/self/*, /proc/<pid>/* and /sys
+    and prints what Linux prints, byte for byte. The kernel needs procfs and a
+    minimal sysfs to pass."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = procfs_program(seed)
+    prog = TMP / "proc-prog"
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
+    init = build_program("exec_prog.c")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None),
+             ("proc", S_IFDIR | 0o755, None, None),
+             ("sys", S_IFDIR | 0o755, None, None)]
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(rb is not None and "Z done" in rb, "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "procfs output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
 def cmd_milestone(args):
     name = args[0]
     if name not in MILESTONES:
