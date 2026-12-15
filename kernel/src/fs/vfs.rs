@@ -627,10 +627,102 @@ pub struct OpenFile {
     /// by how many of these are alive, so dup, fork, close and exit keep the
     /// counts right without bookkeeping.
     pipe_end: Option<Rc<()>>,
+    /// Set for the descriptor-based fds that are not files: eventfd,
+    /// signalfd, timerfd, inotify and fanotify.
+    pub special: Option<Rc<RefCell<Special>>>,
+}
+
+/// The state behind a `Special` OpenFile. Each variant keeps only what the
+/// syscalls and the read/write paths need; there is no wakeup machinery yet,
+/// so a blocking read on an empty queue yields the CPU instead.
+pub enum Special {
+    /// eventfd(2)/eventfd2(2): a u64 counter, optionally in semaphore mode.
+    EventFd { counter: u64, semaphore: bool },
+    /// signalfd(2)/signalfd4(2): the signal mask the fd reports.
+    SignalFd { mask: u64 },
+    /// timerfd(2): the armed interval and value, (secs, nsecs).
+    TimerFd { interval: (i64, i64), value: (i64, i64) },
+    /// inotify(7): (watch descriptor, inode, mask) plus the next free wd.
+    Inotify { watches: Vec<(i32, InodeRef, u32)>, next_wd: i32 },
+    /// fanotify(7): the init flags and event mask; marks are accepted and
+    /// dropped (no event delivery yet).
+    Fanotify { flags: u32, events: u32 },
+}
+
+impl Special {
+    /// True when nothing is queued to read: every variant starts empty.
+    fn empty(&self) -> bool {
+        match self {
+            Special::EventFd { counter, .. } => *counter == 0,
+            Special::SignalFd { .. } => true,
+            Special::TimerFd { .. } => true,
+            Special::Inotify { watches, .. } => watches.is_empty(),
+            Special::Fanotify { .. } => true,
+        }
+    }
 }
 
 /// Linux's default pipe capacity.
 pub const PIPE_CAPACITY: usize = 65536;
+
+/// Read from a `Special` descriptor. Only eventfd queues data the generic
+/// read path can hand back; the others report EAGAIN when non-blocking and
+/// yield otherwise (no signal/timer/inotify delivery yet).
+fn special_read(sp: &Rc<RefCell<Special>>, of: &OpenFile, buf: &mut [u8]) -> Result<usize, isize> {
+    let mut sp = sp.borrow_mut();
+    match &mut *sp {
+        Special::EventFd { counter, semaphore } => {
+            if buf.len() != 8 {
+                return Err(EINVAL);
+            }
+            loop {
+                if *counter != 0 {
+                    let v = if *semaphore { 1 } else { *counter };
+                    if *semaphore {
+                        *counter -= 1;
+                    } else {
+                        *counter = 0;
+                    }
+                    buf[..8].copy_from_slice(&v.to_le_bytes());
+                    return Ok(8);
+                }
+                if of.flags & O_NONBLOCK != 0 {
+                    return Err(EAGAIN);
+                }
+                // Empty: let the writer run.
+                crate::task::yield_now();
+            }
+        }
+        _ => {
+            if of.flags & O_NONBLOCK != 0 || sp.empty() {
+                Err(EAGAIN)
+            } else {
+                Ok(0)
+            }
+        }
+    }
+}
+
+/// Write to a `Special` descriptor: only eventfd accepts writes (exactly 8
+/// bytes, added to the counter, saturating at U64_MAX-1 like Linux).
+fn special_write(sp: &Rc<RefCell<Special>>, of: &OpenFile, buf: &[u8]) -> Result<usize, isize> {
+    let mut sp = sp.borrow_mut();
+    match &mut *sp {
+        Special::EventFd { counter, .. } => {
+            if buf.len() != 8 {
+                return Err(EINVAL);
+            }
+            let add = u64::from_le_bytes(buf[..8].try_into().unwrap());
+            if add > u64::MAX - 1 - *counter {
+                return Err(EINVAL);
+            }
+            *counter += add;
+            let _ = of;
+            Ok(buf.len())
+        }
+        _ => Err(EINVAL),
+    }
+}
 
 /// A pipe: the byte buffer plus weak handles counting each end's fds.
 pub struct Pipe {
@@ -645,8 +737,8 @@ impl Pipe {
         let r = Rc::new(());
         let w = Rc::new(());
         let pipe = Rc::new(RefCell::new(Pipe { buf: Vec::new(), read_end: Rc::downgrade(&r), write_end: Rc::downgrade(&w) }));
-        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r) };
-        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w) };
+        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r), special: None };
+        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w), special: None };
         (rf, wf)
     }
     /// Fds open on the read end.
@@ -669,11 +761,26 @@ impl OpenFile {
             dir_off: self.dir_off,
             pipe: self.pipe.clone(),
             pipe_end: self.pipe_end.clone(),
+            special: self.special.clone(),
         }
     }
 
     pub fn new(inode: InodeRef, flags: u32) -> Self {
-        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None }
+        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, special: None }
+    }
+
+    /// A fresh descriptor for `sp`, readable and writable, with `flags` kept
+    /// for the CLOEXEC/NONBLOCK bits.
+    pub fn special_of(sp: Special, flags: u32) -> Self {
+        OpenFile {
+            inode: null_inode(),
+            offset: 0,
+            flags: O_RDWR | (flags & (O_NONBLOCK | O_CLOEXEC)),
+            dir_off: 0,
+            pipe: None,
+            pipe_end: None,
+            special: Some(Rc::new(RefCell::new(sp))),
+        }
     }
 
     fn writable(&self) -> bool {
@@ -740,6 +847,9 @@ impl ReadFile for OpenFile {
                 crate::task::yield_now();
             }
         }
+        if let Some(sp) = self.special.clone() {
+            return special_read(&sp, self, buf);
+        }
         let kind = self.inode.borrow().kind;
         if matches!(kind, InodeKind::Dir) {
             return Err(EISDIR);
@@ -788,6 +898,9 @@ impl WriteFile for OpenFile {
                 crate::task::yield_now();
             }
         }
+        if let Some(sp) = self.special.clone() {
+            return special_write(&sp, self, buf);
+        }
         let kind = self.inode.borrow().kind;
         match kind {
             InodeKind::Chr(_) => self.device_write(buf),
@@ -809,7 +922,7 @@ impl WriteFile for OpenFile {
 
 impl SeekFile for OpenFile {
     fn seek(&mut self, pos: SeekFrom) -> Result<usize, isize> {
-        if self.pipe.is_some() {
+        if self.pipe.is_some() || self.special.is_some() {
             return Err(ESPIPE);
         }
         let len = self.inode.borrow().data.len();
