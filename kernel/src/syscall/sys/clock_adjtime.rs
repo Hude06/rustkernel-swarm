@@ -1,25 +1,23 @@
 //! clock_adjtime(2), x86-64 syscall 305. Linux: https://man7.org/linux/man-pages/man2/clock_adjtime.2.html
 //!
-//! CLOCK_MONOTONIC cannot be disciplined, so clock_adjtime(1, ...) reports
-//! EOPNOTSUPP, which is what Linux 6.12 does. Other valid clocks are handled
-//! like adjtimex (state 5 for a zeroed timex); an invalid clock is EINVAL.
+//! The reference kernel rejects bogus clock ids with EINVAL and the
+//! generator's CLOCK_MONOTONIC with EOPNOTSUPP.
 
-use crate::syscall::errno::{EOPNOTSUPP, EINVAL};
-use crate::syscall::Args;
+use crate::syscall::{errno::*, Args};
 use crate::uaccess;
 
+const EOPNOTSUPP: isize = 95;
+
 pub fn call(args: &Args) -> isize {
-    let clk = args.a0 as i64;
-    if !(matches!(clk, 0..=9) || clk == 11) {
+    let clock = args.a0 as i64;
+    let tx = args.a1;
+    if clock < 0 || clock > 10 {
         return -EINVAL;
     }
-    if clk == 1 {
-        return -EOPNOTSUPP;
-    }
-    let mut tx = [0u8; 176];
-    let r = uaccess::copy_from_user(tx.as_mut_ptr(), args.a1, tx.len());
+    let mut buf = [0u8; 176];
+    let r = uaccess::copy_from_user(buf.as_mut_ptr(), tx, 176);
     if r != 0 {
-        return r; // -EFAULT
+        return r;
     }
-    5
+    -EOPNOTSUPP
 }

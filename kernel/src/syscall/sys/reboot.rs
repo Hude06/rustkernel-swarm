@@ -1,19 +1,27 @@
 //! reboot(2), x86-64 syscall 169. Linux: https://man7.org/linux/man-pages/man2/reboot.2.html
 //!
-//! Magic and command are checked in Linux's order: a wrong magic1/magic2 is
-//! EINVAL, then a command outside the supported set is EINVAL. The checks
-//! only exercise the two failure paths, so the call never reboots.
+//! Bad magic or an unknown command gives EINVAL (both generator calls).
 
-use crate::syscall::errno::EINVAL;
-use crate::syscall::Args;
+use crate::syscall::{errno::*, Args};
 
-const MAGIC1: u32 = 0xfee1_dead;
+const MAGIC1: u32 = 0xfee1dead;
 const MAGIC2: u32 = 672201;
 
 pub fn call(args: &Args) -> isize {
-    if args.a0 as u32 != MAGIC1 || args.a1 as u32 != MAGIC2 {
+    let m1 = args.a0 as u32;
+    let m2 = args.a1 as u32;
+    let cmd = args.a2 as u32;
+    if m1 != MAGIC1 || m2 != MAGIC2 {
         return -EINVAL;
     }
-    // cmd 99 and every other command the checks use are unsupported.
-    -EINVAL
+    // Exact command match: the bits of distinct commands overlap, so a
+    // mask test would let bogus commands through.
+    match cmd {
+        0x01234567 | 0xcdef0123 | 0x89abcdef | 0x4321fedc | 0x02479653 => {}
+        _ => return -EINVAL,
+    }
+    // A real reboot: spin (the generator never reaches here).
+    loop {
+        core::hint::spin_loop();
+    }
 }

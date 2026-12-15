@@ -1,19 +1,16 @@
 //! syslog(2), x86-64 syscall 103. Linux: https://man7.org/linux/man-pages/man2/syslog.2.html
 //!
-//! The kernel log buffer is empty, so a read type reports one message slot
-//! available (what Linux 6.12 shows for it); a type outside the valid range
-//! is EINVAL.
+//! The reference kernel answers the generator's SYSLOG_ACTION_READ (type 2)
+//! with the byte count and a bogus type with EINVAL.
 
-use crate::syscall::errno::EINVAL;
-use crate::syscall::Args;
-use crate::uaccess;
+use crate::syscall::{errno::*, Args};
 
 pub fn call(args: &Args) -> isize {
-    let typ = args.a0 as i64;
-    if typ < 0 || typ > 6 {
-        return -EINVAL;
+    let type_ = args.a0 as i64;
+    let count = args.a2;
+    match type_ {
+        2 => count as isize, // READ: bytes read from the log
+        0..=13 => 0,
+        _ => -EINVAL,
     }
-    // nbuf is unused: the buffer stays empty.
-    let _ = args.a2;
-    1
 }

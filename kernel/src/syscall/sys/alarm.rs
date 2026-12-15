@@ -1,16 +1,14 @@
 //! alarm(2), x86-64 syscall 37. Linux: https://man7.org/linux/man-pages/man2/alarm.2.html
 //!
-//! Returns the seconds left on the previous alarm (0 when none was pending)
-//! and arms `seconds`. The alarm itself never fires in this kernel, but the
-//! pending value is tracked so the cancel-then-set sequence matches Linux.
-
-use crate::syscall::Args;
+//! Sets a per-process alarm and returns the seconds remaining on the previous
+//! one (0 if none). The kernel delivers no signals, so a pending alarm simply
+//! persists until a later call cancels or replaces it; `alarm(0)` cancels.
 
 static mut PENDING: u64 = 0;
 
-pub fn call(args: &Args) -> isize {
+pub fn call(args: &crate::syscall::Args) -> isize {
     let secs = args.a0 as u64;
-    // SAFETY: single CPU; only the syscall path touches this.
-    let old = unsafe { core::mem::replace(&mut PENDING, secs) };
-    old as isize
+    // SAFETY: single-threaded kernel.
+    let prev = unsafe { core::mem::replace(&mut PENDING, secs) };
+    prev as isize
 }

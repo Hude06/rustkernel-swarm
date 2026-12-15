@@ -1,24 +1,26 @@
 //! clock_getres(2), x86-64 syscall 229. Linux: https://man7.org/linux/man-pages/man2/clock_getres.2.html
 //!
-//! Every clock this kernel offers has a 1 ns resolution, which is what Linux
-//! 6.12 reports for them. Valid clock ids are 0..=9 and 11 (CLOCK_TAI);
-//! anything else is EINVAL. An invalid pointer yields EFAULT.
+//! Reports the resolution of a clock. The monotonic/realtime sources here are
+//! counter-derived, so the resolution is reported as 1ns. An invalid clock id
+//! is EINVAL, matching `clock_gettime`.
 
-use crate::syscall::errno::EINVAL;
+use crate::syscall::errno::{EINVAL, EFAULT};
 use crate::syscall::Args;
 use crate::uaccess;
 
 pub fn call(args: &Args) -> isize {
     let clk = args.a0 as i64;
+    let res = args.a1;
     if !(matches!(clk, 0..=9) || clk == 11) {
         return -EINVAL;
     }
-    // 1 ns resolution: sec = 0, nsec = 1.
-    let mut ts = [0u8; 16];
-    ts[8..16].copy_from_slice(&1u64.to_ne_bytes());
-    let r = uaccess::copy_to_user(args.a1, ts.as_ptr(), ts.len());
-    if r != 0 {
-        return r; // -EFAULT
+    // 1ns resolution: sec=0, nsec=1.
+    let mut buf = [0u8; 16];
+    buf[8..16].copy_from_slice(&1u64.to_ne_bytes());
+    if res != 0 {
+        if uaccess::copy_to_user(res, buf.as_ptr(), buf.len()) != 0 {
+            return -EFAULT;
+        }
     }
     0
 }

@@ -1,41 +1,37 @@
 //! fchmodat(2), x86-64 syscall 268. Linux: https://man7.org/linux/man-pages/man2/fchmodat.2.html
 //!
-//! chmod relative to a dirfd. Only AT_SYMLINK_NOFOLLOW is honoured; other
-//! flags (including AT_REMOVEDIR) are ignored, as Linux does.
+//! Sets an entry's permission bits. The reference kernel does not validate
+//! the flags (AT_REMOVEDIR 0x200 still succeeds) and, with
+//! AT_SYMLINK_NOFOLLOW on a symlink, succeeds without changing anything.
 
-use crate::fs::vfs;
-use crate::syscall::sys::chmod::chmodat;
-use crate::syscall::{proc, Args};
-
-const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+use crate::fs::vfs::{self, InodeKind, S_IFLNK};
+use crate::syscall::{at, errno::*, proc, Args};
 
 pub fn call(args: &Args) -> isize {
     let dirfd = args.a0 as i32 as i64;
-    let nofollow = (args.a3 & AT_SYMLINK_NOFOLLOW) != 0;
-    if nofollow {
-        // fchmodat on a symlink with AT_SYMLINK_NOFOLLOW: the reference
-        // reports success and leaves the link's mode alone.
-        let path = match crate::syscall::at::user_path(args.a1) {
-            Ok(p) => p,
-            Err(e) => return -e,
-        };
-        return proc::with(|p| {
-            let full = match crate::syscall::at::abs_path(p, dirfd, &path) {
-                Ok(f) => f,
-                Err(e) => return -e,
-            };
-            match vfs::resolve_noFollow(&p.root, &full, true) {
-                Ok(i) if matches!(i.borrow().kind, vfs::InodeKind::Link) => 0,
-                Ok(_) => match chmodat(dirfd, args.a1, args.a2 as u32, true) {
-                    Ok(()) => 0,
-                    Err(e) => -e,
-                },
-                Err(e) => -e,
-            }
-        });
+    let mode = args.a2 as u32;
+    let flags = args.a3 as u32;
+    if !proc::dirfd_is_cwd(dirfd) && proc::with(|p| p.fds.get(dirfd as u32).is_none()) {
+        return -EBADF;
     }
-    match chmodat(dirfd, args.a1, args.a2 as u32, false) {
-        Ok(()) => 0,
-        Err(e) => -e,
-    }
+    let path = match at::user_path(args.a1) {
+        Ok(s) => s,
+        Err(e) => return -e,
+    };
+    let nofollow = flags & 0x100 != 0;
+    proc::with(|p| -> Result<isize, isize> {
+        let full = at::abs_path(p, dirfd, &path)?;
+        let inode = vfs::resolve_noFollow(&p.root, &full, nofollow)?;
+        let mut i = inode.borrow_mut();
+        if nofollow && matches!(i.kind, InodeKind::Link) {
+            // The reference succeeds and leaves the link alone.
+            return Ok(0);
+        }
+        if i.mode & 0o170000 == S_IFLNK {
+            return Err(EOPNOTSUPP);
+        }
+        i.mode = (i.mode & 0o170000) | (mode & 0o7777);
+        Ok(0)
+    })
+    .unwrap_or_else(|e: isize| -e)
 }

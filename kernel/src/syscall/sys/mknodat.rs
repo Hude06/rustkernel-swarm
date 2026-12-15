@@ -1,57 +1,46 @@
 //! mknodat(2), x86-64 syscall 259. Linux: https://man7.org/linux/man-pages/man2/mknodat.2.html
 //!
-//! Creates a FIFO, device node, socket or regular file at (`dirfd`, `path`).
-//! An existing name is EEXIST; a missing parent is ENOENT; a directory mode
-//! is EPERM; a mode with no file-type bits makes a regular file (mode 0
-//! included, as Linux does). `dev` is decoded the Linux way: major =
-//! (dev >> 8) & 0xfff, minor = (dev & 0xff) | ((dev >> 12) & !0xff).
+//! Creates a FIFO, character, block, socket or regular node. An existing
+//! entry (or a directory) is EEXIST; a directory mode is EPERM; a mode
+//! without type bits creates a regular file, as the reference does.
 
-use crate::fs::vfs::{self, CharDev, InodeKind};
-use crate::syscall::at;
-use crate::syscall::errno::*;
-use crate::syscall::{proc, Args};
-
-/// Decode a Linux device number into (major, minor).
-pub fn decode_dev(dev: u64) -> (u32, u32) {
-    let maj = ((dev >> 8) & 0xfff) as u32;
-    let min = ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32;
-    (maj, min)
-}
-
-pub fn mknod_at(dirfd: i64, path_ptr: usize, mode: u32, dev: u64) -> Result<(), isize> {
-    let path = at::user_path(path_ptr)?;
-    proc::with(|p| {
-        let full = at::abs_path(p, dirfd, &path)?;
-        let (parent, name) = vfs::lookup_parent(&p.root, &full)?;
-        if parent.borrow().children.contains_key(&name) {
-            return Err(EEXIST);
-        }
-        let (maj, min) = decode_dev(dev);
-        let umask = crate::proc::with(|q| q.umask) as u32;
-        let mode = mode & !umask;
-        let kind = match mode & 0o170000 {
-            vfs::S_IFIFO => InodeKind::Fifo,
-            vfs::S_IFCHR => InodeKind::Chr(CharDev::Raw(maj, min)),
-            vfs::S_IFBLK => InodeKind::Blk(maj, min),
-            vfs::S_IFSOCK => InodeKind::Sock,
-            vfs::S_IFREG => InodeKind::File,
-            vfs::S_IFDIR => return Err(EPERM),
-            // No file-type bits: Linux makes a regular file (mode 0 included).
-            _ => InodeKind::File,
-        };
-        // Ensure the file-type bits are present so stat reports the type even
-        // for a mode-0 node (Linux stores S_IFREG there).
-        let mode = if mode & 0o170000 == 0 { vfs::S_IFREG | mode } else { mode };
-        let i = vfs::inode(kind, mode);
-        parent.borrow_mut().children.insert(name, i);
-        Ok(())
-    })
-}
+use crate::fs::vfs::{self, CharDev, InodeKind, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG, S_IFSOCK};
+use crate::syscall::{at, errno::*, proc, Args};
 
 pub fn call(args: &Args) -> isize {
     let dirfd = args.a0 as i32 as i64;
-    match mknod_at(dirfd, args.a1, args.a2 as u32, args.a3 as u64) {
-        Ok(()) => 0,
-        Err(e) => -e,
-    }
+    let mode = args.a2 as u32;
+    let dev = args.a3 as u32;
+    let path = match at::user_path(args.a1) {
+        Ok(s) => s,
+        Err(e) => return -e,
+    };
+    let maj = (dev >> 8) & 0xfff;
+    let min = dev & 0xff;
+    proc::with(|p| -> Result<isize, isize> {
+        let full = at::abs_path(p, dirfd, &path)?;
+        let (parent, name) = vfs::lookup_parent(&p.root, &full)?;
+        if name.is_empty() || name == "." || name == ".." || parent.borrow().children.contains_key(&name) {
+            return Err(EEXIST);
+        }
+        let typebits = mode & 0o170000;
+        let kind = match typebits {
+            S_IFIFO => InodeKind::Fifo,
+            S_IFCHR => InodeKind::Chr(CharDev::Raw(maj, min)),
+            S_IFBLK => InodeKind::Blk(maj, min),
+            S_IFSOCK => InodeKind::Sock,
+            S_IFDIR => return Err(EPERM),
+            // No type bits: a regular file, as the reference does.
+            _ => InodeKind::File,
+        };
+        // Linux's mknod applies the umask to the permission bits; a mode
+        // without type bits still makes a regular file.
+        let umask = crate::proc::with(|q| q.umask) as u32;
+        let perms = mode & 0o7777 & !umask;
+        let m = if typebits == 0 { S_IFREG | perms } else { typebits | perms };
+        let i = vfs::inode(kind, m);
+        parent.borrow_mut().children.insert(name, i);
+        Ok(0)
+    })
+    .unwrap_or_else(|e: isize| -e)
 }
