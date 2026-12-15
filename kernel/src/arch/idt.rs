@@ -335,6 +335,13 @@ extern "C" fn exception(f: &mut Frame) {
 /// IRQ0 (the PIT) is unmasked, so every IRQ is a timer tick.
 extern "C" fn irq(f: &mut Frame) {
     super::timer::eoi();
-    let _ = f;
+    // QEMU pushes CS/SS = 0x33/0x2b (the two TSS GDT slots) into the ring-3
+    // interrupt frame on the first interrupt after a fresh entry into user
+    // mode, and `iretq` to a zero descriptor #GPs. Normalize a user frame to
+    // the real user segments (same fix the page-fault path applies).
+    if f.cs & 3 == 3 {
+        f.cs = USER_CS as u64;
+        f.ss = USER_DS as u64;
+    }
     crate::task::timer_tick();
 }
