@@ -773,6 +773,7 @@ int main(void) {{
         dlclose(h);
     }}
     printf("G exit %d\\n", {exit_code});
+    printf("Z marker %d\\n", {seed & 0xffff});
     return {exit_code};
 }}
 '''
@@ -822,7 +823,7 @@ def libc_dynamic():
         m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
         return m.group(1) if m else None
     rb, cb = body(ref), body(cand)
-    return [(rb is not None, "Linux ran the program (harness self-check)", ref[-800:]),
+    return [(rb is not None and "Z marker" in rb, "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "dynamic program output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
