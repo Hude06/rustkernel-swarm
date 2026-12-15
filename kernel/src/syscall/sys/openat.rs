@@ -14,7 +14,7 @@ pub fn call(args: &Args) -> isize {
     if flags & !VALID_FLAGS != 0 {
         return -EINVAL;
     }
-    if dirfd != proc::AT_FDCWD && proc::with(|p| p.fds.get(dirfd as u32).is_none()) {
+    if !proc::dirfd_is_cwd(dirfd) && proc::with(|p| p.fds.get(dirfd as u32).is_none()) {
         return -EBADF;
     }
     let path = match proc::user_path(path_ptr) {

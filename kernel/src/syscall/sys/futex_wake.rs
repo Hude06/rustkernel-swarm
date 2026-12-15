@@ -1,8 +1,7 @@
-//! futex_wake(2), x86-64 syscall 454. Linux: https://man7.org/linux/man-pages/man2/futex_wake.2.html
-//! Stub: returns -ENOSYS. Its parity item is `futex_wake` (ref/sysfuzz/gen/futex_wake.c, if listed).
+//! futex_wake(2) parity wrapper; the body lives in `super::futex`.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    super::futex::wake_call(args)
 }

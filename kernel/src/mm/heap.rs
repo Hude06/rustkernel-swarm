@@ -108,7 +108,7 @@ unsafe impl GlobalAlloc for KernelHeap {
         // scanned and marked in one pass in the frame allocator, so a failed
         // attempt never leaves stray frames allocated.
         if need > FRAME_SIZE {
-            const MAX_RUN: usize = 64; // 256 KiB per allocation
+            const MAX_RUN: usize = 16384; // 64 MiB per allocation (file contents)
             if need > MAX_RUN * FRAME_SIZE {
                 return core::ptr::null_mut();
             }

@@ -5,7 +5,7 @@ use crate::fs::vfs::O_CLOEXEC;
 use crate::syscall::{errno::*, proc, Args};
 
 pub fn call(args: &Args) -> isize {
-    let old = args.a0 as i64;
+    let old = args.a0 as i32 as i64;
     let new = args.a1 as i64;
     let flags = args.a2 as u32;
     if flags & !O_CLOEXEC != 0 {

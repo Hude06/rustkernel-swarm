@@ -4,10 +4,11 @@
 use crate::syscall::{proc, Args};
 
 pub fn call(args: &Args) -> isize {
-    let fd = args.a0 as i64;
+    let fd = args.a0 as i32 as i64;
     proc::with(|p| -> Result<isize, isize> {
         let u = proc::fd_of(p, fd)?;
-        let of = p.fds.get(u).unwrap().clone_of();
+        let mut of = p.fds.get(u).unwrap().clone_of();
+        of.flags &= !crate::fs::vfs::O_CLOEXEC; // FD_CLOEXEC is per fd: a dup starts without it
         Ok(p.fds.insert(of) as isize)
     })
     .unwrap_or_else(|e: isize| -e)

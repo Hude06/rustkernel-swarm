@@ -1,10 +1,7 @@
 //! pipe2(2), x86-64 syscall 293. Linux: https://man7.org/linux/man-pages/man2/pipe2.2.html
 
-use alloc::rc::Rc;
-use alloc::vec::Vec;
-use core::cell::RefCell;
 
-use crate::fs::vfs::{Pipe, O_CLOEXEC, O_NONBLOCK, OpenFile};
+use crate::fs::vfs::{Pipe, O_CLOEXEC, O_NONBLOCK};
 use crate::syscall::{errno::*, proc, Args};
 use crate::uaccess;
 
@@ -14,10 +11,10 @@ pub fn call(args: &Args) -> isize {
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return -EINVAL;
     }
-    let pipe = Rc::new(RefCell::new(Pipe { buf: Vec::new(), readers: 1 }));
+    let (rf, wf) = Pipe::new_pair(flags);
     let (r, w) = proc::with(|p| {
-        let r = p.fds.insert(OpenFile::pipe_read(pipe.clone(), flags));
-        let w = p.fds.insert(OpenFile::pipe_write(pipe, flags));
+        let r = p.fds.insert(rf);
+        let w = p.fds.insert(wf);
         (r, w)
     });
     let fds: [i32; 2] = [r as i32, w as i32];

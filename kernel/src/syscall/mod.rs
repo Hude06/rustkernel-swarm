@@ -25,3 +25,6 @@ pub struct Args {
     pub a4: usize,
     pub a5: usize,
 }
+
+/// Debug: print every syscall (never on in a commit).
+pub const TRACE: bool = false;

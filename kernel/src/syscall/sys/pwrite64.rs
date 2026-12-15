@@ -7,7 +7,7 @@ use crate::syscall::{errno::*, proc, Args};
 use crate::uaccess;
 
 pub fn call(args: &Args) -> isize {
-    let (fd, ptr, count, off) = (args.a0 as i64, args.a1, args.a2, args.a3 as i64);
+    let (fd, ptr, count, off) = (args.a0 as i32 as i64, args.a1, args.a2, args.a3 as i64);
     if off < 0 {
         return -EINVAL;
     }
