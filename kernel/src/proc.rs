@@ -72,6 +72,9 @@ pub struct Proc {
     pub traced: bool,
     /// Nice value (getpriority/setpriority); 0 at boot, priority = 20 - nice.
     pub nice: i32,
+    /// LDT slots occupied by a present descriptor written through
+    /// modify_ldt; a not-present write frees the slot.
+    pub ldt_used: Vec<u32>,
 }
 
 /// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
@@ -175,6 +178,7 @@ impl Proc {
             seccomp: Vec::new(),
             traced: false,
             nice: 0,
+            ldt_used: Vec::new(),
         }
     }
 
