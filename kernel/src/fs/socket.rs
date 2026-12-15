@@ -44,6 +44,9 @@ pub struct Socket {
     pub shutdown: u8,
     /// The peer's last fd closed: reads drain to EOF, writes get EPIPE.
     pub peer_closed: bool,
+    /// How many open file descriptions (fds, across fork and dup) refer to
+    /// this socket; the peer is notified only when the last one closes.
+    pub refs: usize,
     pub reuseaddr: bool,
 }
 
@@ -61,6 +64,7 @@ impl Socket {
             backlog: Vec::new(),
             shutdown: 0,
             peer_closed: false,
+            refs: 1,
             reuseaddr: false,
         }
     }

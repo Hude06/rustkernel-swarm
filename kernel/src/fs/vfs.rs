@@ -727,6 +727,10 @@ impl Pipe {
 impl OpenFile {
     /// A copy sharing this description's inode and pipe (a dup).
     pub fn clone_of(&self) -> OpenFile {
+        // A duplicated description counts as another reference to the socket.
+        if let Some(s) = &self.sock {
+            s.borrow_mut().refs += 1;
+        }
         OpenFile {
             inode: self.inode.clone(),
             offset: self.offset,
