@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 pub mod tty;
 pub mod vfs;
+pub mod xattr;
 
 /// Type bits, as in Linux's `stat.h`.
 pub const S_IFMT: u32 = 0o170000;

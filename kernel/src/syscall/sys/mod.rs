@@ -200,6 +200,7 @@ pub mod flistxattr;
 pub mod removexattr;
 pub mod lremovexattr;
 pub mod fremovexattr;
+pub mod xattr_common;
 pub mod tkill;
 pub mod time;
 pub mod futex;
