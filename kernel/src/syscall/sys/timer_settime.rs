@@ -10,14 +10,18 @@ use crate::syscall::Args;
 use crate::uaccess;
 
 pub fn call(args: &Args) -> isize {
-    let tid = args.a0;
-    if tid == 0 {
+    // Linux checks the new_value pointer before anything else: NULL is
+    // -EINVAL, a bad pointer is -EFAULT, then the flags are validated.
+    if args.a2 == 0 {
         return -EINVAL;
     }
     let mut spec = [0u8; 32];
     let r = uaccess::copy_from_user(spec.as_mut_ptr(), args.a2, 32);
     if r != 0 {
         return r; // -EFAULT
+    }
+    if args.a1 & !1 != 0 {
+        return -EINVAL; // only TIMER_ABSTIME (1) is valid
     }
     -EINVAL
 }

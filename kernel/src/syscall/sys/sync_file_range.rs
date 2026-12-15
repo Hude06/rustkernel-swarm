@@ -1,8 +1,14 @@
 //! sync_file_range(2), x86-64 syscall 277. Linux: https://man7.org/linux/man-pages/man2/sync_file_range.2.html
-//! Stub: returns -ENOSYS. Its parity item is `sync_file_range` (ref/sysfuzz/gen/sync_file_range.c, if listed).
+//!
+//! The reference succeeds for any valid descriptor and ignores the flags;
+//! a bad descriptor is EBADF.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::{errno::EBADF, proc, Args};
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    let fd = args.a0 as u32;
+    if proc::with(|p| p.fds.get(fd).is_none()) {
+        return -EBADF;
+    }
+    0
 }

@@ -20,9 +20,8 @@ pub fn call(args: &Args) -> isize {
             // ftruncate on a directory is EINVAL (path truncate is EISDIR).
             return -crate::syscall::errno::EINVAL;
         }
-        if len < c.data.len() {
-            c.data.resize(len, 0);
-        }
+        // Grow or shrink to `len`, zero-filling any new tail.
+        c.data.resize(len, 0);
         c.size = Some(len);
         0
     })

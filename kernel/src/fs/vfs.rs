@@ -760,10 +760,10 @@ impl OpenFile {
         }
     }
 
-    fn writable(&self) -> bool {
+    pub fn writable(&self) -> bool {
         self.flags & 3 != O_RDONLY
     }
-    fn readable(&self) -> bool {
+    pub fn readable(&self) -> bool {
         self.flags & 3 != O_WRONLY
     }
 
