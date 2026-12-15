@@ -1367,6 +1367,24 @@ int main(void) {{
             printf("\\n");
         }}
     }}
+    /* PS: busybox ps -o comm over the live process table (task check-procfs-ps).
+     * The child's stdout is the console; flush the parent's stdio buffer first so
+     * the ps output lands in order. Only command names are printed (stable). */
+    fflush(NULL);
+    {{
+        pid_t q = fork();
+        if (q == 0) {{
+            char *psargv[] = {{"ps", "-o", "comm", 0}};
+            execve("/bin/ps", psargv, 0);
+            printf("PS-exec-failed\\n");
+            _exit(97);
+        }} else if (q > 0) {{
+            int st;
+            wait4(q, &st, 0, NULL);
+            printf("PS-wait status=%d\\n", st);
+        }} else printf("PS-fork-failed\\n");
+    }}
+    printf("PS-DONE\\n");
     printf("Z done\\n");
     return 0;
 }}
@@ -1375,9 +1393,10 @@ int main(void) {{
 
 @milestone
 def procfs():
-    """A seeded glibc-static program reads /proc/self/*, /proc/<pid>/* and /sys
-    and prints what Linux prints, byte for byte. The kernel needs procfs and a
-    minimal sysfs to pass."""
+    """A seeded glibc-static program reads /proc/self/*, /proc/<pid>/* and /sys,
+    then runs busybox ps -o comm over the live process table, and prints what
+    Linux prints, byte for byte. The kernel needs procfs and a minimal sysfs
+    to pass."""
     seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
     src = procfs_program(seed)
     prog = TMP / "proc-prog"
@@ -1385,6 +1404,8 @@ def procfs():
     init = build_program("exec_prog.c")
     extra = [("bin", S_IFDIR | 0o755, None, None),
              ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None),
+             ("bin/busybox", S_IFREG | 0o755, (REF / "busybox").read_bytes(), None),
+             ("bin/ps", S_IFLNK | 0o777, b"busybox", None),
              ("proc", S_IFDIR | 0o755, None, None),
              ("sys", S_IFDIR | 0o755, None, None)]
     ref = qemu("ref", initramfs(init, extra), 120)
@@ -1397,7 +1418,7 @@ def procfs():
         m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
         return m.group(1) if m else None
     rb, cb = body(ref), body(cand)
-    return [(rb is not None and "Z done" in rb, "Linux ran the program (harness self-check)", ref[-800:]),
+    return [(ran(rb, 'Z done', 'PS-DONE'), "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "procfs output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
