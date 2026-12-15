@@ -1222,11 +1222,18 @@ int main(void) {{
     buf[strcspn(buf, "\\n")] = 0;
     printf("Q childcomm %s\\n", buf);
     snprintf(path, sizeof path, "/proc/%d/stat", (int)p);
-    read_small(path, buf, sizeof buf);
-    {{
+    /* The child writes the pipe then calls pause(); poll its state until it is
+     * observably S so the printed state is deterministic on both sides. */
+    char cstate = '?';
+    for (int tries = 0; tries < 400; tries++) {{
+        read_small(path, buf, sizeof buf);
         char *sp = strrchr(buf, ')');
-        printf("Q childstate %c\\n", sp ? *(sp + 2) : '?');
+        cstate = sp ? *(sp + 2) : '?';
+        if (cstate == 'S') break;
+        struct timespec ts = {{ 0, 5 * 1000000L }};
+        nanosleep(&ts, NULL);
     }}
+    printf("Q childstate %c\\n", cstate);
     int status;
     kill(p, SIGKILL);
     wait4(p, &status, 0, NULL);
