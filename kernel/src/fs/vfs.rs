@@ -851,7 +851,10 @@ impl ReadFile for OpenFile {
             loop {
                 {
                     let mut sk = s.borrow_mut();
-                    if !sk.rx.is_empty() || sk.shutdown & 1 != 0 {
+                    if !sk.rx.is_empty() || sk.shutdown & 1 != 0 || sk.peer_closed {
+                        if sk.rx.is_empty() && sk.peer_closed {
+                            return Ok(0); // drained and the peer is gone: EOF
+                        }
                         return sk.recv_from_self(buf);
                     }
                     if self.flags & O_NONBLOCK != 0 {
