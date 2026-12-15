@@ -4,7 +4,7 @@
 use crate::syscall::{errno::EBADF, proc, Args};
 
 pub fn call(args: &Args) -> isize {
-    let old = args.a0 as i64;
+    let old = args.a0 as i32 as i64;
     let new = args.a1 as i64;
     if new < 0 || new >= 1024 {
         return -EBADF;

@@ -7,7 +7,7 @@ use crate::fs::vfs;
 use crate::syscall::{errno::EBADF, proc, Args};
 
 pub fn call(args: &Args) -> isize {
-    for dirfd in [args.a0 as i64, args.a2 as i64] {
+    for dirfd in [args.a0 as i32 as i64, args.a2 as i32 as i64] {
         if dirfd != proc::AT_FDCWD {
             if proc::with(|p| p.fds.get(dirfd as u32).is_none()) {
                 return -EBADF;

@@ -15,7 +15,7 @@ pub fn call(args: &Args) -> isize {
     }
     // A non-AT_FDCWD dirfd must be a valid fd (the generator only uses
     // AT_FDCWD, but Linux answers EBADF for a bad one).
-    for dirfd in [args.a0 as i64, args.a2 as i64] {
+    for dirfd in [args.a0 as i32 as i64, args.a2 as i32 as i64] {
         if dirfd != proc::AT_FDCWD {
             if proc::with(|p| p.fds.get(dirfd as u32).is_none()) {
                 return -crate::syscall::errno::EBADF;

@@ -7,7 +7,7 @@ use crate::syscall::errno::EINVAL;
 use crate::syscall::{proc, Args};
 
 pub fn call(args: &Args) -> isize {
-    let fd = args.a0 as i64;
+    let fd = args.a0 as i32 as i64;
     let len = args.a1;
     proc::with(|p| {
         let u = match proc::fd_of(p, fd) {
