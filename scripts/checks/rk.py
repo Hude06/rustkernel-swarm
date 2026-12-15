@@ -426,6 +426,121 @@ def shell_script(seed):
     return "\n".join(lines) + "\n"
 
 
+def inet_program(seed):
+    """A seeded C program using real glibc sockets: a TCP client/server echo over
+    127.0.0.1 and a UDP sendto/recvfrom round trip. Prints only stable values
+    (labels, fixed ports, payloads, counts) — no addresses of heap, no times."""
+    import random
+    r = random.Random(seed)
+    port = 21000 + seed % 1000
+    uport = port + 1
+    payload = " ".join(r.choice(["alpha", "beta", "gamma", "delta", "echo"]) for _ in range(r.randint(3, 8)))
+    n = r.randint(2, 5)
+    return f'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+static void die(const char *m) {{ perror(m); exit(1); }}
+static void lo_up(void) {{
+  int d = socket(AF_INET, SOCK_DGRAM, 0);
+  if (d < 0) die("lo-socket");
+  struct ifreq ifr; memset(&ifr, 0, sizeof ifr);
+  strcpy(ifr.ifr_name, "lo");
+  if (ioctl(d, SIOCGIFFLAGS, &ifr) < 0) die("SIOCGIFFLAGS");
+  ifr.ifr_flags |= IFF_UP;
+  if (ioctl(d, SIOCSIFFLAGS, &ifr) < 0) die("SIOCSIFFLAGS");
+  close(d);
+}}
+static struct sockaddr_in addr(int p) {{
+  struct sockaddr_in a; memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET; a.sin_port = htons(p);
+  a.sin_addr.s_addr = inet_addr("127.0.0.1");
+  return a;
+}}
+int main(void) {{
+  char buf[512];
+  lo_up();
+  struct sockaddr_in a = addr({port}), u = addr({uport});
+  int ls = socket(AF_INET, SOCK_STREAM, 0);
+  if (ls < 0) die("socket");
+  if (bind(ls, (struct sockaddr *)&a, sizeof a) < 0) die("bind");
+  if (listen(ls, 1) < 0) die("listen");
+  int cs = socket(AF_INET, SOCK_STREAM, 0);
+  if (connect(cs, (struct sockaddr *)&a, sizeof a) < 0) die("connect");
+  int as = accept(ls, 0, 0);
+  if (as < 0) die("accept");
+  printf("A tcp established\\n");
+  for (int i = 0; i < {n}; i++) {{
+    char msg[64];
+    int m = snprintf(msg, sizeof msg, "msg%d:{payload}", i);
+    if (write(cs, msg, m) != m) die("write");
+    int k = read(as, buf, m);
+    if (k != m) die("read-server");
+    buf[m] = 0;
+    printf("B s<-c %s\\n", buf);
+    if (write(as, msg, m) != m) die("write2");
+    k = read(cs, buf, m);
+    if (k != m) die("read-client");
+    buf[m] = 0;
+    printf("C c<-s %s\\n", buf);
+  }}
+  struct sockaddr_in sa; socklen_t sl = sizeof sa;
+  if (getsockname(as, (struct sockaddr *)&sa, &sl) < 0) die("getsockname");
+  printf("D local %s %d\\n", inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
+  if (getpeername(cs, (struct sockaddr *)&sa, &sl) < 0) die("getpeername");
+  printf("E peer %s %d\\n", inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
+  shutdown(cs, SHUT_RDWR); close(cs); close(as); close(ls);
+  printf("F tcp closed\\n");
+  int us = socket(AF_INET, SOCK_DGRAM, 0);
+  if (us < 0) die("udp-socket");
+  if (bind(us, (struct sockaddr *)&u, sizeof u) < 0) die("udp-bind");
+  if (sendto(us, "{payload}", {len(payload)}, 0, (struct sockaddr *)&u, sizeof u) < 0) die("sendto");
+  int k = recvfrom(us, buf, sizeof buf, 0, 0, 0);
+  if (k < 0) die("recvfrom");
+  buf[k] = 0;
+  printf("G udp %s %d\\n", buf, k);
+  close(us);
+  printf("H done\\n");
+  return 0;
+}}
+'''
+
+
+@milestone
+def inet_loopback():
+    """A seeded glibc program doing TCP and UDP over 127.0.0.1 prints what
+    Linux prints, byte for byte."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = inet_program(seed)
+    prog = TMP / "inet-prog"
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
+    init = build_program("exec_prog_inet.c")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(rb is not None, "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "inet loopback output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
 def cmd_milestone(args):
     name = args[0]
     if name not in MILESTONES:
