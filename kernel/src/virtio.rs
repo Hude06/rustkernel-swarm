@@ -63,7 +63,7 @@ pub struct VirtioBlk {
     avail: *mut u16,
     used: *mut u8,
     /// Last used-ring index we have consumed.
-    last_idx: u16,
+    last_idx: core::cell::Cell<u16>,
     /// Scratch buffer (virtual + physical + length) for one request.
     scratch_v: usize,
     scratch_p: usize,
@@ -129,6 +129,34 @@ fn wr64(v: usize, off: usize, val: u64) {
     unsafe { ptr::write_volatile((v + off) as *mut u64, val) };
 }
 
+/// Map one 2 MiB page of `paddr` into the kernel direct map (PML4[511] ->
+/// PDPT -> PD), extending it above the first 4 GiB. Idempotent enough for
+/// boot-time use.
+///
+/// # Safety
+/// Boot-time, single CPU, frame allocator live.
+unsafe fn map_direct_2m(paddr: usize) {
+    const PML4_DI: usize = 511; // the direct map lives under PML4[511]
+    let pml4 = mm::frame::boot_pml4().addr();
+    let e = ptr::read_volatile(mm::phys_to_virt(pml4 + PML4_DI * 8) as *const u64);
+    let pdpt = (e & !0xfff) as usize;
+    let pi = (paddr >> 30) & 0x1ff;
+    let mut pd = (ptr::read_volatile(mm::phys_to_virt(pdpt + pi * 8) as *const u64) & !0xfff) as usize;
+    if pd == 0 {
+        let f = mm::frame::alloc_frame().expect("no frame for direct map");
+        pd = f.addr();
+        ptr::write_bytes(mm::phys_to_virt(pd) as *mut u8, 0, 4096);
+        ptr::write_volatile(mm::phys_to_virt(pdpt + pi * 8) as *mut u64, pd as u64 | 3);
+    }
+    let di = (paddr >> 21) & 0x1ff;
+    // present | write | page-size (2 MiB)
+    ptr::write_volatile(
+        mm::phys_to_virt(pd + di * 8) as *mut u64,
+        (paddr & !0x1f_ffff) as u64 | 0x83,
+    );
+    // No TLB entry can exist yet for a brand-new mapping, so no invlpg.
+}
+
 /// Walk the PCI capability list and collect the virtio caps we need.
 fn parse_caps(d: &PciDev, common: &mut Option<Cap>, notify: &mut Option<Cap>, device: &mut Option<Cap>) {
     let mut p = d.cfg8(0x34) as u32;
@@ -159,6 +187,12 @@ fn parse_caps(d: &PciDev, common: &mut Option<Cap>, notify: &mut Option<Cap>, de
 /// Bring up the virtio-blk device and queue 0. Returns the sector count.
 pub fn init() -> Option<u64> {
     let d = crate::pci::find_virtio_blk()?;
+    // A 64-bit BAR can live above the 4 GiB the boot page tables cover; map
+    // one extra 2 MiB page of the direct map for it when needed.
+    if d.bar0 >= 0x1_0000_0000 {
+        // SAFETY: boot-time, single CPU, frame allocator live.
+        unsafe { map_direct_2m(d.bar0 as usize & !0x1f_ffff) };
+    }
     let base = mm::phys_to_virt(d.bar0 as usize);
     let mut common = None;
     let mut notify = None;
@@ -222,7 +256,7 @@ pub fn init() -> Option<u64> {
             desc: mm::phys_to_virt(desc_p) as *mut u8,
             avail: mm::phys_to_virt(avail_p) as *mut u16,
             used: mm::phys_to_virt(used_p) as *mut u8,
-            last_idx: 0,
+            last_idx: core::cell::Cell::new(0),
             scratch_v,
             scratch_p,
             scratch_len: 16 * 1024,
@@ -255,14 +289,16 @@ pub fn write(off: u64, buf: &[u8]) {
     let mut done = 0;
     while done < buf.len() {
         let n = (buf.len() - done).min(d.scratch_len);
-        let chunk = &buf[done..done + n];
+        // SAFETY: the request copies the bytes out and never keeps the slice.
+        let chunk = unsafe { core::slice::from_raw_parts_mut(buf[done..done + n].as_ptr() as *mut u8, n) };
         request(off + done as u64, chunk, false);
         done += n;
     }
 }
 
-/// One synchronous virtio-blk request at 512-byte sector `sector`.
-fn request(sector: u64, buf: &[u8], is_read: bool) {
+/// One synchronous virtio-blk request at 512-byte sector `sector`. On a read
+/// the scratch data is copied back into `buf`; on a write it is copied out.
+fn request(sector: u64, buf: &mut [u8], is_read: bool) {
     // SAFETY: the whole request runs with interrupts off; `DEV` is set once
     // at boot and never moves.
     unsafe {
@@ -301,10 +337,10 @@ fn request(sector: u64, buf: &[u8], is_read: bool) {
         ptr::write_volatile(d.notify as *mut u32, 0);
         // Wait for the used ring to advance (idx lives at byte 2).
         let used = d.used;
-        while ptr::read(used.add(2) as *const u16) == d.last_idx {
+        while ptr::read(used.add(2) as *const u16) == d.last_idx.get() {
             pause();
         }
-        d.last_idx = ptr::read(used.add(2) as *const u16);
+        d.last_idx.set(ptr::read(used.add(2) as *const u16));
         let st = ptr::read(status);
         if is_read {
             ptr::copy_nonoverlapping(d.scratch_v as *const u8, buf.as_mut_ptr(), buf.len());

@@ -173,6 +173,7 @@ fn build_tree(fs: &Ext2, ino: u32) -> InodeRef {
     } else {
         c.data = read_data(fs, size, &direct);
     }
+    drop(c);
     node
 }
 
@@ -374,23 +375,21 @@ fn serialise(fs: &mut Ext2) {
             let c = node.borrow();
             let dblock = direct[0] as usize * bs;
             let mut pos = dblock;
-            let mut emit = |name: &[u8], ein: u32, ftype: u8, rec: usize| {
-                wr32(img, pos, ein);
-                wr16(img, pos + 4, rec as u16);
-                img[pos + 6] = name.len() as u8;
-                img[pos + 7] = ftype;
-                img[pos + 8..pos + 8 + name.len()].copy_from_slice(name);
-                pos += rec;
+            let mut emit = |img: &mut Vec<u8>, pos: &mut usize, name: &[u8], ein: u32, ftype: u8, rec: usize| {
+                wr32(img, *pos, ein);
+                wr16(img, *pos + 4, rec as u16);
+                img[*pos + 6] = name.len() as u8;
+                img[*pos + 7] = ftype;
+                img[*pos + 8..*pos + 8 + name.len()].copy_from_slice(name);
+                *pos += rec;
             };
-            emit(b".", ino, 2, align4(DENT_HDR + 1));
-            emit(b"..", parent_ino, 2, align4(DENT_HDR + 2));
-            let used = pos - dblock;
+            emit(img, &mut pos, b".", ino, 2, align4(DENT_HDR + 1));
+            emit(img, &mut pos, b"..", parent_ino, 2, align4(DENT_HDR + 2));
             for (name, ch) in c.children.iter() {
                 let chi = ch.borrow();
                 let ftype = if matches!(chi.kind, InodeKind::Dir) { 2 } else { 1 };
                 let rec = align4(DENT_HDR + name.len());
-                let _ = used;
-                emit(name.as_bytes(), chi.ino as u32, ftype, rec);
+                emit(img, &mut pos, name.as_bytes(), chi.ino as u32, ftype, rec);
             }
             // Pad the last entry's rec_len to the block end.
             let mut p = dblock;

@@ -448,8 +448,9 @@ pub fn create_follow(root: &InodeRef, path: &str, mode: u32, excl: bool) -> Resu
         match existing {
             None => {
                 let f = inode(InodeKind::File, S_IFREG | (mode & 0o7777));
+                let nlen = name.len();
                 parent.borrow_mut().children.insert(name, f.clone());
-                ext2_dir_add(&parent, name.len());
+                ext2_dir_add(&parent, nlen);
                 return Ok(f);
             }
             Some(c) if matches!(c.borrow().kind, InodeKind::Link) => {
@@ -574,8 +575,9 @@ pub fn create(root: &InodeRef, path: &str, mode: u32) -> Result<InodeRef, isize>
         return Err(EEXIST);
     }
     let f = inode(InodeKind::File, S_IFREG | (mode & 0o7777));
+    let nlen = name.len();
     parent.borrow_mut().children.insert(name, f.clone());
-    ext2_dir_add(&parent, name.len());
+    ext2_dir_add(&parent, nlen);
     Ok(f)
 }
 
@@ -592,8 +594,9 @@ pub fn symlink(root: &InodeRef, path: &str, target: &str) -> Result<(), isize> {
     }
     let l = inode(InodeKind::Link, S_IFLNK | 0o777);
     l.borrow_mut().data = target.as_bytes().to_vec();
+    let nlen = name.len();
     parent.borrow_mut().children.insert(name, l);
-    ext2_dir_add(&parent, name.len());
+    ext2_dir_add(&parent, nlen);
     Ok(())
 }
 
@@ -648,8 +651,9 @@ pub fn link_at(root: &InodeRef, oldpath: &str, newpath: &str, follow: bool) -> R
     } else {
         target
     };
+    let nlen = new_name.len();
     new_parent.borrow_mut().children.insert(new_name, inode.clone());
-    ext2_dir_add(&new_parent, new_name.len());
+    ext2_dir_add(&new_parent, nlen);
     let mut c = inode.borrow_mut();
     c.nlink += 1;
     Ok(())
@@ -689,10 +693,12 @@ pub fn rename(root: &InodeRef, oldpath: &str, newpath: &str) -> Result<(), isize
         new_parent.borrow_mut().children.remove(&new_name);
         ext2_dir_rem(&new_parent, new_name.len());
     }
+    let onlen = old_name.len();
+    let nnlen = new_name.len();
     old_parent.borrow_mut().children.remove(&old_name);
-    ext2_dir_rem(&old_parent, old_name.len());
+    ext2_dir_rem(&old_parent, onlen);
     new_parent.borrow_mut().children.insert(new_name, child);
-    ext2_dir_add(&new_parent, new_name.len());
+    ext2_dir_add(&new_parent, nnlen);
     Ok(())
 }
 
