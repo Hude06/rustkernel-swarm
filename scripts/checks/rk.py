@@ -1094,6 +1094,165 @@ def libc_dynamic():
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
+def pthreads_program(seed):
+    """Seeded glibc pthreads program: threads, mutex/cond/barrier/rwlock, TLS,
+    pthread_once, TSD, pthread_kill, a detached thread. All output is printed by
+    the main thread in a fixed order after joining, so it is deterministic on
+    Linux even though the threads interleave."""
+    nthreads = 2 + seed % 4
+    return r"""
+#define SEED %d
+#define NT (%d)
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static int shared_base;
+static pthread_once_t once_ctl = PTHREAD_ONCE_INIT;
+static void init_once(void) { shared_base = SEED * 13 + 1; }
+
+static pthread_key_t tsd_key;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+static int turn = 0;
+static pthread_barrier_t bar;
+static pthread_rwlock_t rwl = PTHREAD_RWLOCK_INITIALIZER;
+static int counter = 0;
+static int pending = 1;
+static int data[8];
+static unsigned char bulk[4096];
+static volatile int sig_seen[8];
+static long slot[8];
+__thread int tls_val;
+__thread int my_idx;
+
+static void tsd_dtor(void *p) {
+    long i = (long)(intptr_t)p;
+    pthread_mutex_lock(&lock);
+    slot[i] += i * 17 + shared_base;
+    pthread_mutex_unlock(&lock);
+}
+
+static void handler(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    sig_seen[my_idx] = si->si_signo;
+    pthread_cond_broadcast(&cv);
+}
+
+static void *worker(void *arg) {
+    long i = (long)(intptr_t)arg;
+    int k, K = 20 + (SEED %% 30);
+    my_idx = (int)i;
+    pthread_once(&once_ctl, init_once);
+    tls_val = SEED * 31 + (int)i;
+    pthread_setspecific(tsd_key, (void *)(intptr_t)i);
+    for (k = 0; k < K; k++) {
+        pthread_mutex_lock(&lock);
+        counter++;
+        bulk[i * 512 + (k %% 512)] = (unsigned char)(SEED + i + k);
+        pthread_mutex_unlock(&lock);
+    }
+    pthread_rwlock_wrlock(&rwl);
+    data[i] = SEED + (int)i;
+    pthread_rwlock_unlock(&rwl);
+    pthread_mutex_lock(&lock);
+    while (turn != (int)i) pthread_cond_wait(&cv, &lock);
+    slot[i] += shared_base + tls_val;
+    turn = (int)i + 1;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&lock);
+    pthread_barrier_wait(&bar);
+    pthread_mutex_lock(&lock);
+    while (sig_seen[i] == 0) pthread_cond_wait(&cv, &lock);
+    pthread_mutex_unlock(&lock);
+    slot[i] += sig_seen[i] * 100L;
+    return (void *)(intptr_t)(tls_val * 7);
+}
+
+static void *detached(void *arg) {
+    long i = (long)(intptr_t)arg;
+    int k;
+    for (k = 0; k < 64; k++)
+        bulk[3584 + k] = (unsigned char)(SEED * 3 + (int)i + k);
+    pthread_mutex_lock(&lock);
+    pending--;
+    slot[7] += SEED + (int)i;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&lock);
+    pthread_exit(NULL);
+}
+
+int main(void) {
+    int i, sum = 0, csum = 0;
+    long ret;
+    void *vret;
+    pthread_t th[8], det;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_flags = SA_SIGINFO;
+    sa.sa_sigaction = handler;
+    sigaction(SIGUSR1, &sa, 0);
+    pthread_barrier_init(&bar, NULL, NT);
+    pthread_key_create(&tsd_key, tsd_dtor);
+    pthread_create(&det, NULL, detached, (void *)(intptr_t)NT);
+    for (i = 0; i < NT; i++)
+        pthread_create(&th[i], NULL, worker, (void *)(intptr_t)i);
+    for (i = 0; i < NT; i++)
+        pthread_kill(th[i], SIGUSR1);
+    pthread_mutex_lock(&lock);
+    while (pending > 0) pthread_cond_wait(&cv, &lock);
+    pthread_mutex_unlock(&lock);
+    for (i = 0; i < NT; i++) {
+        pthread_join(th[i], &vret);
+        slot[i] += (long)(intptr_t)vret;
+    }
+    for (i = 0; i < 4096; i++) sum += bulk[i];
+    for (i = 0; i < NT; i++) csum += data[i];
+    printf("PT base %%d\\n", shared_base);
+    printf("PT counter %%d\\n", counter);
+    for (i = 0; i < NT; i++) printf("PT slot %%d %%ld\\n", i, slot[i]);
+    printf("PT bulk %%d\\n", sum);
+    printf("PT data %%d\\n", csum);
+    printf("PT det %%ld\\n", slot[7]);
+    printf("PT done\\n");
+    return 0;
+}
+""" % (seed, nthreads)
+
+
+@milestone
+def pthreads():
+    """A seeded glibc pthreads program (threads, mutex/cond/barrier/rwlock,
+    TLS, TSD, pthread_kill, detached thread) runs on rustkernel and prints what
+    Linux prints, byte for byte."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = pthreads_program(seed)
+    prog = TMP / "pthreads-prog"
+    subprocess.run([cc(), "-static", "-pthread", "-O1", "-x", "c", "-o", str(prog), "-"],
+                   input=src, text=True, check=True)
+    init = build_program("exec_prog.c")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(ran(rb, "PT done"), "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "pthreads program output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
 def cmd_milestone(args):
     name = args[0]
     if name not in MILESTONES:
