@@ -30,6 +30,8 @@ import sys
 import tempfile
 import time
 
+import ext2fs
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 REF = pathlib.Path(os.environ.get("RK_REF", "/opt/ref"))
 SYSFUZZ = ROOT / "ref" / "sysfuzz"
@@ -147,7 +149,7 @@ def cpio(entries):
     return bytes(out)
 
 
-S_IFDIR, S_IFREG, S_IFLNK, S_IFCHR = 0o040000, 0o100000, 0o120000, 0o020000
+S_IFDIR, S_IFREG, S_IFLNK, S_IFCHR, S_IFBLK = 0o040000, 0o100000, 0o120000, 0o020000, 0o060000
 
 
 def fixture():
@@ -180,8 +182,9 @@ def initramfs(init_elf, extra=()):
 
 # ---------------------------------------------------------------- QEMU
 
-def qemu(kind, initrd, timeout, stop=("@@done",), kernel=None):
-    """Boot `kind` ("cand" or "ref") and return its console output (\\r removed)."""
+def qemu(kind, initrd, timeout, stop=("@@done",), kernel=None, drive=None):
+    """Boot `kind` ("cand" or "ref") and return its console output (\\r removed).
+    `drive`, if given, is attached as a virtio-blk raw disk."""
     if kind == "ref":
         kernel, cmdline = REF / "vmlinuz", LINUX_CMDLINE
     else:
@@ -190,6 +193,8 @@ def qemu(kind, initrd, timeout, stop=("@@done",), kernel=None):
             "-nographic", "-no-reboot", "-monitor", "none", "-serial", "stdio", "-nodefaults",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-kernel", str(kernel), "-initrd", str(initrd), "-append", cmdline]
+    if drive is not None:
+        args += ["-drive", f"file={drive},if=virtio,format=raw"]
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                          start_new_session=True)
     os.set_blocking(p.stdout.fileno(), False)
@@ -1605,6 +1610,160 @@ def preempt_timer():
             (cb is not None and cb == rb, "preempt-timer output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
+
+
+def virtio_blk_ext2_program(seed):
+    """A C source for milestone virtio-blk-ext2. Loads the ext4/virtio-blk
+    modules from the initramfs, mknods /dev/vda, mounts it ext4 at /mnt, walks
+    the tree printing a stable FNV-1a hash of every file, writes and reads back
+    a marker, then syncs and unmounts. Only deterministic values are printed."""
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/mount.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <errno.h>
+
+#define SEED {seed}
+
+static unsigned long long fnv(const unsigned char *p, size_t n) {{
+    unsigned long long h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; i++) {{ h ^= p[i]; h *= 0x100000001b3ULL; }}
+    return h;
+}}
+
+static int insmod(const char *path) {{
+    static unsigned char buf[3 * 1024 * 1024];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -100000 + fd;
+    ssize_t n = read(fd, buf, sizeof buf);
+    close(fd);
+    if (n < 0) return -200000;
+    return (int)syscall(SYS_init_module, buf, n, "");
+}}
+
+static int cmp_str(const void *a, const void *b) {{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}}
+
+static void walk(const char *dir, const char *rel) {{
+    DIR *d = opendir(dir);
+    if (!d) {{ printf("E %s <opendir>\\n", rel[0] ? rel : "."); return; }}
+    struct dirent *e;
+    char **names = NULL; size_t nn = 0, cap = 0;
+    while ((e = readdir(d))) {{
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (nn == cap) {{ cap = cap ? cap * 2 : 16; names = realloc(names, cap * sizeof *names); }}
+        names[nn++] = strdup(e->d_name);
+    }}
+    closedir(d);
+    qsort(names, nn, sizeof *names, cmp_str);
+    for (size_t i = 0; i < nn; i++) {{
+        char path[512], nrel[512];
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        if (rel[0]) snprintf(nrel, sizeof nrel, "%s/%s", rel, names[i]);
+        else snprintf(nrel, sizeof nrel, "%s", names[i]);
+        struct stat st;
+        if (stat(path, &st) < 0) {{ printf("E %s <stat %d>\\n", nrel, errno); continue; }}
+        if (S_ISDIR(st.st_mode)) {{
+            printf("D %s %o %ld\\n", nrel, st.st_mode & 07777, (long)st.st_size);
+            walk(path, nrel);
+        }} else {{
+            unsigned char buf[1 << 20];
+            int fd = open(path, O_RDONLY);
+            unsigned long long h = 0;
+            ssize_t k;
+            if (fd >= 0) {{
+                while ((k = read(fd, buf, sizeof buf)) > 0) h = fnv(buf, k) ^ (h * 31 + 7);
+                close(fd);
+            }}
+            printf("F %s %o %ld %016llx\\n", nrel, st.st_mode & 07777, (long)st.st_size, h);
+        }}
+        free(names[i]);
+    }}
+    free(names);
+}}
+
+int main(void) {{
+    printf("@@prog\\n");
+    mount("proc", "/proc", "proc", 0, NULL);
+    const char *mods[] = {{"crc16", "libcrc32c", "crc32c_generic", "mbcache", "jbd2", "ext4", "virtio_blk"}};
+    for (int i = 0; i < 7; i++) {{
+        char p[64]; snprintf(p, sizeof p, "/lib/%s.ko", mods[i]);
+        printf("insmod %s %d\\n", mods[i], insmod(p));
+    }}
+    unlink("/dev/vda");
+    int mr = mknod("/dev/vda", S_IFBLK | 0600, makedev(254, 0));
+    printf("mknod %d\\n", mr);
+    int mo = mount("/dev/vda", "/mnt", "ext4", 0, NULL);
+    printf("mount %d\\n", mo);
+    if (mo == 0) {{
+        walk("/mnt", "");
+        int fd = open("/mnt/marker", O_WRONLY | O_TRUNC, 0644);
+        if (fd >= 0) {{
+            char m[64]; int n = snprintf(m, sizeof m, "rustkernel virtio-blk-ext2 seed %d\\n", SEED);
+            write(fd, m, n); close(fd);
+        }}
+        printf("marker-write %d\\n", fd);
+        int fd2 = open("/mnt/marker", O_RDONLY);
+        char rb[128]; ssize_t k = fd2 >= 0 ? read(fd2, rb, sizeof rb - 1) : -1;
+        if (fd2 >= 0) {{ rb[k > 0 ? k : 0] = 0; close(fd2); }} else rb[0] = 0;
+        printf("marker-read %s\\n", rb);
+        sync();
+        printf("umount %d\\n", umount("/mnt"));
+    }}
+    printf("Z done\\n");
+    printf("@@done\\n");
+    return 0;
+}}
+'''
+
+
+@milestone
+def virtio_blk_ext2():
+    """A seeded ext2/4 image on a virtio-blk disk: the kernel loads the ext4 and
+    virtio-blk modules, mounts the image and reproduces Linux's tree walk and
+    marker round-trip byte for byte. Needs init_module, mknod, virtio-blk and
+    ext4 mount support."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = virtio_blk_ext2_program(seed)
+    prog = TMP / "vbe-prog"
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"],
+                   input=src, text=True, check=True)
+    init = build_program("exec_prog.c")
+    mods = ROOT / "scripts" / "checks" / "ext2mods"
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None),
+             ("lib", S_IFDIR | 0o755, None, None),
+             ("mnt", S_IFDIR | 0o755, None, None),
+             ("dev", S_IFDIR | 0o755, None, None)]
+    for m in ["crc16", "libcrc32c", "crc32c_generic", "mbcache", "jbd2", "ext4", "virtio_blk"]:
+        extra.append((f"lib/{m}.ko", S_IFREG | 0o644, (mods / f"{m}.ko").read_bytes(), None))
+    ir = initramfs(init, extra)
+    disk = TMP / f"vbe-{seed}.img"
+    ext2fs.mkfs(str(disk), seed)
+    disk_ref = TMP / f"vbe-{seed}-ref.img"
+    disk_cand = TMP / f"vbe-{seed}-cand.img"
+    shutil.copyfile(disk, disk_ref)
+    shutil.copyfile(disk, disk_cand)
+    ref = qemu("ref", ir, 180, drive=str(disk_ref))
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", ir, 180, kernel=kernel, drive=str(disk_cand))
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(rb is not None and "Z done" in rb, "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "virtio-blk ext2 output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
 def cmd_milestone(args):
