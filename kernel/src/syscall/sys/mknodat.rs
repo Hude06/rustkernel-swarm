@@ -8,10 +8,12 @@ use crate::fs::vfs::{self, CharDev, InodeKind, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIF
 use crate::syscall::{at, errno::*, proc, Args};
 
 pub fn call(args: &Args) -> isize {
-    let dirfd = args.a0 as i32 as i64;
-    let mode = args.a2 as u32;
-    let dev = args.a3 as u32;
-    let path = match at::user_path(args.a1) {
+    call_at(args.a0 as i32 as i64, args.a1, args.a2 as u32, args.a3 as u32)
+}
+
+/// mknodat with explicit dirfd/mode/dev; used by mknod(2).
+pub fn call_at(dirfd: i64, path_ptr: usize, mode: u32, dev: u32) -> isize {
+    let path = match at::user_path(path_ptr) {
         Ok(s) => s,
         Err(e) => return -e,
     };
