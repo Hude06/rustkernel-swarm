@@ -52,6 +52,110 @@ checks:
     memory_mb: 4096
     command: "python3 scripts/checks/rk.py milestone busybox-sh"
     description: "busybox sh runs a shell script generated from the seed (pipes, loops, subshells, files, arithmetic, sort/grep/sed/wc) and its output equals Linux's byte for byte."
+  - id: ms-libc-static
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone libc-static"
+    description: "glibc static programs (stdio, malloc, strings, files): output equals Linux's byte for byte (check written by task check-libc-static)."
+  - id: ms-busybox-applets
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone busybox-applets"
+    description: "busybox with 40+ applets (awk, find, xargs, tar, gzip, sha256sum...): output equals Linux's byte for byte (check written by task check-busybox-applets)."
+  - id: ms-signals
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone signals"
+    description: "signal delivery: handlers, masks, kill, SIGCHLD, SIGPIPE, alarm, sigaltstack: output equals Linux's byte for byte (check written by task check-signals)."
+  - id: ms-preempt-timer
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone preempt-timer"
+    description: "timer interrupts and preemptive scheduling: output equals Linux's byte for byte (check written by task check-preempt-timer)."
+  - id: ms-pthreads
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone pthreads"
+    description: "POSIX threads: clone threads, TLS, futex blocking, mutex/cond/barrier: output equals Linux's byte for byte (check written by task check-pthreads)."
+  - id: ms-libc-dynamic
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone libc-dynamic"
+    description: "dynamically linked programs (ld-linux, libc.so.6, libm): output equals Linux's byte for byte (check written by task check-libc-dynamic)."
+  - id: ms-inet-loopback
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone inet-loopback"
+    description: "TCP and UDP over 127.0.0.1: output equals Linux's byte for byte (check written by task check-inet-loopback)."
+  - id: ms-procfs
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone procfs"
+    description: "/proc and /sys basics: output equals Linux's byte for byte (check written by task check-procfs)."
+  - id: ms-smp
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone smp"
+    description: "multiple CPUs (-smp 4): output equals Linux's byte for byte (check written by task check-smp)."
+  - id: ms-virtio-blk-ext2
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone virtio-blk-ext2"
+    description: "a disk: virtio-blk + ext2 read/write: output equals Linux's byte for byte (check written by task check-virtio-blk-ext2)."
+  - id: ms-python
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone python"
+    description: "a static Python runs a generated script: output equals Linux's byte for byte (check written by task check-python)."
+  - id: ms-gcc
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone gcc"
+    description: "gcc compiles and runs a generated C file inside the guest: output equals Linux's byte for byte (check written by task check-gcc)."
+  - id: ms-desktop
+    kind: test-suite
+    required: false
+    output: tap
+    timeout_s: 1800
+    memory_mb: 4096
+    command: "python3 scripts/checks/rk.py milestone desktop"
+    description: "Weston desktop on virtio-gpu with scripted input: output equals Linux's byte for byte (check written by task check-desktop)."
   - {id: diff__sysctl, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen _sysctl", reference_command: "python3 scripts/checks/rk.py diff-run ref",
      command: "python3 scripts/checks/rk.py diff-run cand"}
@@ -1594,6 +1698,215 @@ tasks:
       checks: [ms-busybox-sh]
       blocked_by: [sys-write, sys-read, sys-openat, sys-close, sys-dup, sys-lseek, sys-pipe2, sys-getdents64, sys-newfstatat, sys-mkdirat, sys-chdir-getcwd, sys-umask, sys-brk, sys-mmap, sys-munmap, sys-ids, sys-pids, sys-uname, sys-sched-yield, sys-clock-gettime, sys-getrandom]
 
+    - id: check-libc-static
+      title: "Write the libc-static milestone check: glibc static programs (stdio, malloc, strings, files)"
+      kind: milestone
+      level: 3
+      points: 10
+      statement: "Write milestone `libc-static`: generate a C program from the seed that uses real glibc (not rt.h): printf with ints/strings/doubles, malloc/realloc/free in loops, qsort/bsearch, string.h, fopen/fprintf/fgets/fseek on files in /scratch, opendir/readdir (sorted before printing), getenv, atexit, exit codes. Build it with `x86_64-linux-gnu-gcc -static -O1` in the harness and pack it as /bin/prog; /init (exec_sh-style) runs it and prints @@done. The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: []
+    - id: libc-static
+      title: "Make it run: glibc static programs (stdio, malloc, strings, files) (milestone ms-libc-static)"
+      kind: milestone
+      level: 4
+      points: 15
+      statement: "Make milestone libc-static pass: whatever glibc's static startup and the program need (TLS via arch_prctl, IRELATIVE/ifunc relocations, brk/mmap growth for malloc, stdio buffering on files and the console, readdir via getdents64, exit/atexit). All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-libc-static]
+      blocked_by: [check-libc-static]
+    - id: check-busybox-applets
+      title: "Write the busybox-applets milestone check: busybox with 40+ applets (awk, find, xargs, tar, gzip, sha256sum...)"
+      kind: milestone
+      level: 3
+      points: 10
+      statement: "Write milestone `busybox-applets`: like busybox-sh but the generated script also exercises awk, cut, find, xargs, sort -n/-r/-u, uniq -c, tail, od, md5sum, sha256sum, gzip/gunzip, tar c/x/t, diff, cmp, expr, basename, dirname, test/[, ln -s, cp -r, mv, rm -r, chmod, stat -c '%s %a %F', readlink, realpath, env, true/false, nested functions, here-documents, case, traps on EXIT. Link all used applets into /bin. The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: []
+    - id: busybox-applets
+      title: "Make it run: busybox with 40+ applets (awk, find, xargs, tar, gzip, sha256sum...) (milestone ms-busybox-applets)"
+      kind: milestone
+      level: 4
+      points: 15
+      statement: "Make milestone busybox-applets pass on rustkernel (find what each applet calls by running it on Linux; fix the kernel, not the script). All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-busybox-applets]
+      blocked_by: [check-busybox-applets]
+    - id: check-signals
+      title: "Write the signals milestone check: signal delivery: handlers, masks, kill, SIGCHLD, SIGPIPE, alarm, sigaltstack"
+      kind: milestone
+      level: 3
+      points: 10
+      statement: "Write milestone `signals`: a seeded glibc-static program that installs handlers (sa_flags incl. SA_SIGINFO, SA_RESTART, SA_NODEFER, SA_RESETHAND, SA_ONSTACK), blocks/unblocks with sigprocmask, raises/kill()s itself and forked children, waits for SIGCHLD, writes to a closed pipe (SIGPIPE/EPIPE), uses alarm()/setitimer with pause/sigsuspend, sigaltstack, siglongjmp out of a handler, and checks interrupted syscalls (EINTR vs restart). Print only ordering and values that are deterministic on Linux. The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-libc-static]
+    - id: signals
+      title: "Make it run: signal delivery: handlers, masks, kill, SIGCHLD, SIGPIPE, alarm, sigaltstack (milestone ms-signals)"
+      kind: milestone
+      level: 5
+      points: 15
+      statement: "Make milestone signals pass: real signal delivery on return to user mode (signal frames with ucontext/siginfo, rt_sigreturn), pending/blocked sets per thread, default actions (terminate with exit status, core = terminate, stop/continue), SIGCHLD on child exit, EINTR/SA_RESTART on blocking syscalls, timers that fire signals. All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-signals]
+      blocked_by: [check-signals, libc-static]
+    - id: check-preempt-timer
+      title: "Write the preempt-timer milestone check: timer interrupts and preemptive scheduling"
+      kind: milestone
+      level: 3
+      points: 10
+      statement: "Write milestone `preempt-timer`: a seeded glibc-static program forks N CPU-bound children that each spin a known number of iterations and then write their result through a pipe; the parent collects and prints them sorted, then uses nanosleep/clock_nanosleep ordering tests (children sleeping different amounts report in sleep order). A kernel without preemption must hang or fail this. The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-libc-static]
+    - id: preempt-timer
+      title: "Make it run: timer interrupts and preemptive scheduling (milestone ms-preempt-timer)"
+      kind: milestone
+      level: 5
+      points: 15
+      statement: "Make milestone preempt-timer pass: LAPIC (or PIT/HPET) timer interrupts, a preemptive round-robin scheduler with time slices, sleeping tasks woken by timers, blocking (not spinning) pipe/wait4/nanosleep. All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-preempt-timer]
+      blocked_by: [check-preempt-timer, libc-static]
+    - id: check-pthreads
+      title: "Write the pthreads milestone check: POSIX threads: clone threads, TLS, futex blocking, mutex/cond/barrier"
+      kind: milestone
+      level: 4
+      points: 10
+      statement: "Write milestone `pthreads`: a seeded glibc-static program (-pthread) that creates/joins threads, uses mutexes, condition variables, barriers, rwlocks, __thread variables, pthread_once, thread-specific data, pthread_kill, and detached threads; workers do deterministic work and the main thread prints results in a fixed order. The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-libc-static, check-preempt-timer]
+    - id: pthreads
+      title: "Make it run: POSIX threads: clone threads, TLS, futex blocking, mutex/cond/barrier (milestone ms-pthreads)"
+      kind: milestone
+      level: 6
+      points: 15
+      statement: "Make milestone pthreads pass: clone with CLONE_VM|CLONE_THREAD|CLONE_SETTLS|CLONE_CHILD_CLEARTID etc., thread groups (getpid vs gettid, exit vs exit_group), per-thread signal masks, real futex wait/wake with timeouts, set_robust_list, clear_child_tid wakeups on thread exit. All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-pthreads]
+      blocked_by: [check-pthreads, preempt-timer]
+    - id: check-libc-dynamic
+      title: "Write the libc-dynamic milestone check: dynamically linked programs (ld-linux, libc.so.6, libm)"
+      kind: milestone
+      level: 4
+      points: 10
+      statement: "Write milestone `libc-dynamic`: the libc-static and pthreads programs built WITHOUT -static, with /lib64/ld-linux-x86-64.so.2, /lib/x86_64-linux-gnu/libc.so.6, libm.so.6 (and what `ldd` lists) copied from the image into the initramfs at the same paths, plus a program that dlopen()s libm and calls cos(). The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-libc-static]
+    - id: libc-dynamic
+      title: "Make it run: dynamically linked programs (ld-linux, libc.so.6, libm) (milestone ms-libc-dynamic)"
+      kind: milestone
+      level: 6
+      points: 15
+      statement: "Make milestone libc-dynamic pass: execve of PT_INTERP binaries (load the interpreter, AT_BASE/AT_PHDR/AT_ENTRY auxv), file-backed mmap (MAP_PRIVATE copy-on-write of file pages, PROT changes via mprotect), PIE executables (ET_DYN with a randomized-or-fixed base matching what the program can observe). All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-libc-dynamic]
+      blocked_by: [check-libc-dynamic, libc-static, pthreads]
+    - id: check-inet-loopback
+      title: "Write the inet-loopback milestone check: TCP and UDP over 127.0.0.1"
+      kind: milestone
+      level: 4
+      points: 10
+      statement: "Write milestone `inet-loopback`: /init brings `lo` up (ioctl SIOCSIFFLAGS) and a seeded glibc program runs a TCP server and client in forked processes over 127.0.0.1 (bind/listen/accept/connect, send/recv of seeded sizes incl. partial reads, shutdown, SO_REUSEADDR, getsockname with the port the server chose), plus UDP sendto/recvfrom and poll/epoll readiness. Print only deterministic values. The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-libc-static]
+    - id: inet-loopback
+      title: "Make it run: TCP and UDP over 127.0.0.1 (milestone ms-inet-loopback)"
+      kind: milestone
+      level: 6
+      points: 15
+      statement: "Make milestone inet-loopback pass: an AF_INET/AF_INET6 socket layer with a loopback device, TCP state machine enough for loopback (handshake, data, FIN, RST), UDP datagrams, port allocation, readiness for poll/epoll. All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-inet-loopback]
+      blocked_by: [check-inet-loopback, libc-static, preempt-timer]
+    - id: check-procfs
+      title: "Write the procfs milestone check: /proc and /sys basics"
+      kind: milestone
+      level: 3
+      points: 10
+      statement: "Write milestone `procfs`: a seeded program and busybox commands read /proc/self/{status,stat,cmdline,environ,maps (normalized: permissions + path only),fd/,exe}, /proc/<child>/status, /proc/mounts, /proc/meminfo (field names only), /proc/cpuinfo (field names only), /proc/uptime (format only), /sys/devices/system/cpu/online; `ps -o pid,ppid,stat,comm` with pids normalized. Mount /proc and /sys in /init on both kernels. The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-libc-static]
+    - id: procfs
+      title: "Make it run: /proc and /sys basics (milestone ms-procfs)"
+      kind: milestone
+      level: 5
+      points: 15
+      statement: "Make milestone procfs pass: a procfs and a minimal sysfs mounted by mount(2), generated from live kernel state. All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-procfs]
+      blocked_by: [check-procfs, libc-static]
+    - id: check-smp
+      title: "Write the smp milestone check: multiple CPUs (-smp 4)"
+      kind: milestone
+      level: 5
+      points: 10
+      statement: "Write milestone `smp`: give qemu() an smp parameter; boot both kernels with -smp 4 and run a seeded pthreads workload (atomic counters, mutex-protected shared state, sched_setaffinity to each CPU, sched_getcpu) whose printed totals are deterministic; also print nproc and /sys/devices/system/cpu/online. The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-pthreads]
+    - id: smp
+      title: "Make it run: multiple CPUs (-smp 4) (milestone ms-smp)"
+      kind: milestone
+      level: 7
+      points: 15
+      statement: "Make milestone smp pass: bring up the APs (INIT-SIPI-SIPI), per-CPU data and GDT/TSS/IDT, LAPIC timers on each CPU, IPIs for TLB shootdown and reschedule, SMP-safe locking in mm/fs/scheduler, sched_setaffinity. All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-smp]
+      blocked_by: [check-smp, pthreads, procfs]
+    - id: check-virtio-blk-ext2
+      title: "Write the virtio-blk-ext2 milestone check: a disk: virtio-blk + ext2 read/write"
+      kind: milestone
+      level: 5
+      points: 10
+      statement: "Write milestone `virtio-blk-ext2`: the harness generates a seeded ext2 image (write a small pure-Python ext2 writer in scripts/checks, or extend image/Dockerfile with e2fsprogs and rebuild the image locally), attaches it with -drive if=virtio, /init mounts /dev/vda on /mnt, and busybox lists, reads, writes, renames and syncs files; after power-off the harness re-reads the image and prints its tree. Linux needs virtio_blk and ext2/ext4: if the Debian kernel has them as modules, add the modules to the reference initramfs (image change) and insmod them; document the image change in the PR (the owner republishes the image digest). The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-procfs]
+    - id: virtio-blk-ext2
+      title: "Make it run: a disk: virtio-blk + ext2 read/write (milestone ms-virtio-blk-ext2)"
+      kind: milestone
+      level: 7
+      points: 15
+      statement: "Make milestone virtio-blk-ext2 pass: PCI enumeration, virtio (modern PCI transport, virtqueues), a virtio-blk driver, a block cache, an ext2 driver (read and write), mount(2) of block devices, sync/fsync. All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-virtio-blk-ext2]
+      blocked_by: [check-virtio-blk-ext2, procfs, preempt-timer]
+    - id: check-python
+      title: "Write the python milestone check: a static Python runs a generated script"
+      kind: milestone
+      level: 6
+      points: 10
+      statement: "Write milestone `python`: add a pinned Python userland to the image (python-build-standalone static build or Debian's python3 with its libs, pinned by sha256) and rebuild the image locally (document it; the owner republishes the digest); pack it into the initramfs (or the ext2 disk) and run a seeded script (ints, floats, dicts, classes, exceptions, json, re, os.listdir, subprocess of busybox, threading). The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-libc-dynamic, check-virtio-blk-ext2]
+    - id: python
+      title: "Make it run: a static Python runs a generated script (milestone ms-python)"
+      kind: milestone
+      level: 8
+      points: 15
+      statement: "Make milestone python pass on rustkernel. All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-python]
+      blocked_by: [check-python, libc-dynamic, pthreads]
+    - id: check-gcc
+      title: "Write the gcc milestone check: gcc compiles and runs a generated C file inside the guest"
+      kind: milestone
+      level: 6
+      points: 10
+      statement: "Write milestone `gcc`: pack the image's gcc toolchain (cc1, as, ld, crt files, libc.a/headers) into a guest disk; /init compiles a seeded C file with gcc -O1 -static, runs it, and prints its output and the sha256 of the produced binary. The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-virtio-blk-ext2, check-libc-dynamic]
+    - id: gcc
+      title: "Make it run: gcc compiles and runs a generated C file inside the guest (milestone ms-gcc)"
+      kind: milestone
+      level: 8
+      points: 15
+      statement: "Make milestone gcc pass on rustkernel (vfork/posix_spawn, pipes between cc1/as/ld, large mmaps, many files). All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-gcc]
+      blocked_by: [check-gcc, libc-dynamic, virtio-blk-ext2]
+    - id: check-desktop
+      title: "Write the desktop milestone check: Weston desktop on virtio-gpu with scripted input"
+      kind: milestone
+      level: 7
+      points: 10
+      statement: "Write milestone `desktop` (MILESTONES.md 'Planned'): pinned Weston rootfs with the pixman renderer, virtio-gpu and virtio-input in QEMU, scripted input via the QEMU monitor/QMP, screenshots compared with Linux's. The check is a new `@milestone` in scripts/checks/rk.py plus its program(s) in ref/programs/ (both protected paths: this task is the sanctioned exception). Rules for every check: (1) it boots Linux and rustkernel on the same initramfs and compares output byte for byte, like ms-busybox-sh; (2) the program is generated from SWARM_SEED so it can't be special-cased; (3) the PR shows Linux-vs-Linux runs on 5 seeds giving identical output (determinism) and the 'Linux ran it (harness self-check)' line passing; (4) it shows what rustkernel does on current main (expected: fails); (5) the reviewer reruns all of that. Never make a check easier to pass; drop nondeterministic output (addresses, times, pids) by printing only stable values."
+      checks: [selftest]
+      blocked_by: [check-python]
+    - id: desktop
+      title: "Make it run: Weston desktop on virtio-gpu with scripted input (milestone ms-desktop)"
+      kind: milestone
+      level: 9
+      points: 15
+      statement: "Make milestone desktop pass on rustkernel: DRM/KMS for virtio-gpu, evdev for virtio-input, Unix sockets with SCM_RIGHTS fd passing, shared memory (memfd + mmap), poll/epoll on everything. All checks run in the project image (README.md). selftest, ms-run-init, ms-busybox-sh and every earlier milestone must keep passing. Too big for one session? Split it (claim <task>-<piece>, list the pieces in NOTES)."
+      checks: [ms-desktop]
+      blocked_by: [check-desktop, gcc, python, smp]
+
 task_kinds:
   foundation:
     description: "Shared kernel machinery other tasks build on (arch, mm, fs, exec)."
@@ -1637,6 +1950,19 @@ parity:
   items:
     - {id: ms-run-init, kind: milestone, what: "a static x86-64 Linux program runs as /init in user mode: it is loaded from the initramfs, its write(1) reaches the console, exit_group ends it", checks: [ms-run-init]}
     - {id: ms-busybox-sh, kind: milestone, what: "busybox sh runs a generated script (fork, exec, pipes, files) and prints exactly what it prints on Linux", checks: [ms-busybox-sh], after: [ms-run-init, write, read, openat, close, mmap, brk, getdents64, pipe2, dup2, newfstatat]}
+    - {id: ms-libc-static, kind: milestone, what: "glibc static programs (stdio, malloc, strings, files), exactly as on Linux", checks: [ms-libc-static], after: [ms-busybox-sh]}
+    - {id: ms-busybox-applets, kind: milestone, what: "busybox with 40+ applets (awk, find, xargs, tar, gzip, sha256sum...), exactly as on Linux", checks: [ms-busybox-applets], after: [ms-busybox-sh]}
+    - {id: ms-signals, kind: milestone, what: "signal delivery: handlers, masks, kill, SIGCHLD, SIGPIPE, alarm, sigaltstack, exactly as on Linux", checks: [ms-signals], after: [ms-busybox-sh]}
+    - {id: ms-preempt-timer, kind: milestone, what: "timer interrupts and preemptive scheduling, exactly as on Linux", checks: [ms-preempt-timer], after: [ms-busybox-sh]}
+    - {id: ms-pthreads, kind: milestone, what: "POSIX threads: clone threads, TLS, futex blocking, mutex/cond/barrier, exactly as on Linux", checks: [ms-pthreads], after: [ms-busybox-sh]}
+    - {id: ms-libc-dynamic, kind: milestone, what: "dynamically linked programs (ld-linux, libc.so.6, libm), exactly as on Linux", checks: [ms-libc-dynamic], after: [ms-busybox-sh]}
+    - {id: ms-inet-loopback, kind: milestone, what: "TCP and UDP over 127.0.0.1, exactly as on Linux", checks: [ms-inet-loopback], after: [ms-busybox-sh]}
+    - {id: ms-procfs, kind: milestone, what: "/proc and /sys basics, exactly as on Linux", checks: [ms-procfs], after: [ms-busybox-sh]}
+    - {id: ms-smp, kind: milestone, what: "multiple CPUs (-smp 4), exactly as on Linux", checks: [ms-smp], after: [ms-busybox-sh]}
+    - {id: ms-virtio-blk-ext2, kind: milestone, what: "a disk: virtio-blk + ext2 read/write, exactly as on Linux", checks: [ms-virtio-blk-ext2], after: [ms-busybox-sh]}
+    - {id: ms-python, kind: milestone, what: "a static Python runs a generated script, exactly as on Linux", checks: [ms-python], after: [ms-busybox-sh]}
+    - {id: ms-gcc, kind: milestone, what: "gcc compiles and runs a generated C file inside the guest, exactly as on Linux", checks: [ms-gcc], after: [ms-busybox-sh]}
+    - {id: ms-desktop, kind: milestone, what: "Weston desktop on virtio-gpu with scripted input, exactly as on Linux", checks: [ms-desktop], after: [ms-busybox-sh]}
     - {id: coverage, kind: coverage, what: "the coverage check reports which of the 375 x86-64 syscalls the list names (the goal needs all of them: min_coverage 1.0)", checks: [coverage]}
     - {id: _sysctl, kind: syscall, what: "_sysctl() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff__sysctl], after: [ms-run-init]}
     - {id: accept, kind: syscall, what: "accept() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_accept], after: [ms-run-init]}
