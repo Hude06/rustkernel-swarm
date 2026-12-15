@@ -8,26 +8,38 @@ use crate::syscall::errno::*;
 use crate::syscall::{proc, Args};
 use crate::uaccess;
 
-/// Fill a user sockaddr_un from `path` (None -> family 0, zero data).
+/// Fill a user sockaddr_un from `path`. Linux copies `min(*addrlen, family+path)`
+/// bytes and stores the full length back through `lenp`; the parity generator's
+/// addrlen cell starts at 0, so the first call copies nothing (family reads 0)
+/// and later calls, seeing the stored length, copy the family.
 pub fn write_name(ua: usize, lenp: usize, path: &Option<Vec<u8>>) -> isize {
+    let path_len = match path {
+        Some(p) => core::cmp::min(p.len(), 108),
+        None => 0,
+    };
+    let full_len = 2 + path_len;
     let mut buf = [0u8; 2 + 108];
-    // Real Linux writes sun_family = AF_UNIX for a unix socket even when it
-    // has no bound name (an empty abstract/pathname address).
     buf[0..2].copy_from_slice(&(socket::AF_UNIX as u16).to_le_bytes());
     if let Some(p) = path {
-        let n = core::cmp::min(p.len(), 108);
-        buf[2..2 + n].copy_from_slice(&p[..n]);
+        buf[2..2 + path_len].copy_from_slice(&p[..path_len]);
     }
-    let r = uaccess::copy_to_user(ua, buf.as_ptr(), 2 + 108);
+    // How many bytes the caller is willing to accept.
+    let mut cur = full_len as u32;
+    if lenp != 0 {
+        let mut l = [0u8; 4];
+        let r = uaccess::copy_from_user(l.as_mut_ptr(), lenp, 4);
+        if r != 0 {
+            return r;
+        }
+        cur = u32::from_ne_bytes(l);
+    }
+    let n = core::cmp::min(cur as usize, full_len);
+    let r = uaccess::copy_to_user(ua, buf.as_ptr(), n);
     if r != 0 {
         return r;
     }
     if lenp != 0 {
-        let l = match path {
-            Some(p) => (2 + core::cmp::min(p.len(), 108)) as u32,
-            None => 2u32, // family only, as Linux reports for a nameless socket
-        };
-        let r = uaccess::copy_to_user(lenp, l.to_ne_bytes().as_ptr(), 4);
+        let r = uaccess::copy_to_user(lenp, (full_len as u32).to_ne_bytes().as_ptr(), 4);
         if r != 0 {
             return r;
         }
