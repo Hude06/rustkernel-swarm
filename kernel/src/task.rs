@@ -65,6 +65,9 @@ pub struct Task {
     /// flag bits). 0 means "no signal": the task is auto-reaped on exit and
     /// is not waitable, as Linux's clone(2) with exit_signal 0 behaves.
     pub exit_signal: i32,
+    /// The registered `rseq` area for THIS task (Linux's rseq is per-task):
+    /// address (0 = none), length and signature.
+    pub rseq: (u64, u32, u32),
 }
 
 impl Task {
@@ -341,13 +344,10 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         clear_child_tid: 0,
         sleep_ticks: 0,
         exit_signal: SIGCHLD as i32,
+        rseq: (0, 0, 0),
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
-    crate::serial::write_bytes(b"FORK pushed\n");
-    crate::serial::write_byte(b'P');
-    crate::serial::write_byte(0x30 + (pid % 10) as u8);
-    crate::serial::write_bytes(b"\n");
     let i = tasks().len() - 1;
     switch_to(i);
     unreachable!("the boot context is never resumed")
@@ -378,7 +378,6 @@ pub const SIGCHLD: u64 = 17;
 /// pid, new tid); a plain fork copies both eagerly. Returns the child's tid
 /// to the parent; the child returns 0 from the same syscall.
 pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize, tls: u64) -> isize {
-    crate::serial::write_bytes(b"FORK enter\n");
     let pid = alloc_pid();
     let parent = current();
     // A thread joins the parent's thread group: tgid = parent's pid, tid = new.
@@ -425,13 +424,10 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         // Threads are never wait4-able (Linux without __WALL), whatever
         // exit_signal glibc passed.
         exit_signal: if is_thread { 0 } else { exit_signal },
+        rseq: (0, 0, 0),
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
-    crate::serial::write_bytes(b"FORK pushed\n");
-    crate::serial::write_byte(b'P');
-    crate::serial::write_byte(0x30 + (pid % 10) as u8);
-    crate::serial::write_bytes(b"\n");
     if flags & CLONE_VFORK != 0 {
         // The parent sleeps until the child execs or exits; running the child
         // until it blocks or finishes is close enough (it exec's at once).
@@ -446,15 +442,6 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
 /// the signal number for a fatal signal). Never returns.
 pub fn exit_current(status: i32) -> ! {
     let me = current();
-    crate::serial::write_bytes(b"EXIT enter pid=");
-    crate::serial::write_byte(0x30 + (me.pid % 10) as u8);
-    crate::serial::write_byte(b' ');
-    crate::serial::write_byte(0x30 + (me.tid % 10) as u8);
-    crate::serial::write_byte(b' ');
-    crate::serial::write_byte(0x30 + ((status >> 8) % 10) as u8);
-    crate::serial::write_bytes(b" sig=");
-    crate::serial::write_byte(0x30 + (status % 10) as u8);
-    crate::serial::write_bytes(b"\n");
     if me.pid == 1 {
         // Linux panics when init exits; the checks have stopped reading by now.
         crate::halt();
@@ -862,6 +849,7 @@ fn exec_data(data: &[u8], name: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], dept
     t.exe = String::from(name);
     t.argv = argv;
     t.clear_child_tid = 0;
+    t.rseq = (0, 0, 0);
     t.fs_base = 0;
     asys::write_fs_base(0);
     FpuState::initial().restore();

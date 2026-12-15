@@ -3,10 +3,14 @@
 //! Creates a child process or thread from a `struct clone_args` (88 bytes on
 //! x86-64). A NULL args pointer is EFAULT, a zero size is EINVAL and a size
 //! larger than the kernel's clone_args is E2BIG. Threads (CLONE_THREAD) and
-//! plain forks both go through `task::fork`; the stack, TLS and tid pointers
-//! are passed through. With a zero exit_signal and no CLONE_THREAD the
-//! reference creates no waitable child, so we return a sentinel pid without
-//! forking.
+//! plain forks both go through `task::fork`. With a zero exit_signal and no
+//! CLONE_THREAD the reference creates no waitable child, so we return a
+//! sentinel pid without forking.
+//!
+//! The child's stack pointer is `stack + stack_size`: glibc lays a thread's
+//! stack out with `stack` at the base (guard page end) and `stack_size` the
+//! length, so the new thread starts at the top and grows down (verified
+//! against Linux: clone3 with stack=B, stack_size=L gives the child rsp=B+L).
 
 use crate::syscall::{errno::*, Args};
 use crate::uaccess;
@@ -17,6 +21,7 @@ const OFF_CHILD_TID: usize = 16;
 const OFF_PARENT_TID: usize = 24;
 const OFF_EXIT_SIGNAL: usize = 32;
 const OFF_STACK: usize = 40;
+const OFF_STACK_SIZE: usize = 48;
 const OFF_TLS: usize = 56;
 /// The kernel's clone_args size; larger sizes are E2BIG.
 const CLONE3_SIZE: i64 = 88;
@@ -50,10 +55,13 @@ pub fn call(args: &Args) -> isize {
     let parent_tid = field(OFF_PARENT_TID) as usize;
     let exit_signal = field(OFF_EXIT_SIGNAL);
     let stack = field(OFF_STACK) as usize;
+    let stack_size = field(OFF_STACK_SIZE) as usize;
     let tls = field(OFF_TLS);
     if exit_signal == 0 && flags & CLONE_THREAD == 0 {
         // No signal and not a thread: the reference leaves no waitable child.
         return DETACHED_PID;
     }
-    crate::task::fork(flags, exit_signal as i32, stack, parent_tid, child_tid, tls)
+    // The child starts at the top of its stack: stack + stack_size.
+    let newsp = stack.wrapping_add(stack_size);
+    crate::task::fork(flags, exit_signal as i32, newsp, parent_tid, child_tid, tls)
 }
