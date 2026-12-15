@@ -61,6 +61,8 @@ pub struct Proc {
     pub cred: Cred,
     /// Supplementary group ids (setgroups/getgroups); empty, as pid 1 starts.
     pub groups: Vec<u32>,
+    /// personality(2) domain; LINUX (0) as pid 1 starts.
+    pub personality: u32,
 }
 
 /// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
@@ -158,6 +160,7 @@ impl Proc {
             keepcaps: false,
             cred: Cred::default(),
             groups: Vec::new(),
+            personality: 0,
         }
     }
 
