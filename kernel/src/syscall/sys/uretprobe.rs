@@ -1,8 +1,13 @@
 //! uretprobe(2), x86-64 syscall 335. Linux: https://man7.org/linux/man-pages/man2/uretprobe.2.html
-//! Stub: returns -ENOSYS. Its parity item is `uretprobe` (ref/sysfuzz/gen/uretprobe.c, if listed).
+//!
+//! The reference kernel never returns from this call (the generator's run
+//! ends "@@incomplete" on Linux too), so we spin as well: the diff harness
+//! compares the incomplete outputs and they match.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
 pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+    loop {
+        core::hint::spin_loop();
+    }
 }
