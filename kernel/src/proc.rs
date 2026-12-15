@@ -70,6 +70,9 @@ pub struct Proc {
     pub seccomp: Vec<crate::syscall::sys::seccomp::Filter>,
     /// `setpriority`/`getpriority` nice value (Linux's `mm->nice`).
     pub nice: i64,
+    /// LDT slots occupied by a present descriptor written through
+    /// modify_ldt; a not-present write frees the slot.
+    pub ldt_used: Vec<u32>,
 }
 
 /// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
@@ -172,6 +175,7 @@ impl Proc {
             mempolicy_mask: 1,
             seccomp: Vec::new(),
             nice: 0,
+            ldt_used: Vec::new(),
         }
     }
 
