@@ -41,6 +41,7 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_DIRECTORY: u32 = 0o200000;
 pub const O_NOFOLLOW: u32 = 0o400000;
 pub const O_LARGEFILE: u32 = 0o100000;
+pub const O_PATH: u32 = 0o10000000;
 
 /// A character device the VFS knows how to read and write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,6 +73,12 @@ pub enum InodeKind {
     Chr(CharDev),
     /// A symbolic link; `data` holds the target.
     Link,
+    /// A FIFO (named pipe) node.
+    Fifo,
+    /// A block-device node with its (major, minor).
+    Blk(u32, u32),
+    /// A socket node.
+    Sock,
 }
 
 /// One inode: its type, mode, owners, contents and (for directories) children.
@@ -740,6 +747,7 @@ impl OpenFile {
             InodeKind::Chr(CharDev::Null) => Ok(0),
             InodeKind::Chr(CharDev::Console) => Ok(0), // no input yet
             InodeKind::Chr(CharDev::Raw(..)) => Err(ENXIO),
+            InodeKind::Fifo | InodeKind::Blk(..) | InodeKind::Sock => Ok(0),
             _ => Err(ENOTDIR),
         }
     }
@@ -752,6 +760,7 @@ impl OpenFile {
             }
             InodeKind::Chr(CharDev::Null) | InodeKind::Chr(CharDev::Zero) => Ok(buf.len()),
             InodeKind::Chr(CharDev::Raw(..)) => Err(ENXIO),
+            InodeKind::Fifo | InodeKind::Blk(..) | InodeKind::Sock => Ok(buf.len()),
             _ => Err(ENOTDIR),
         }
     }
