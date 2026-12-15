@@ -330,6 +330,7 @@ pub fn init() {
     wrmsr(IA32_LSTAR, &raw const syscall_entry as u64);
     // Clear IF, and like Linux also TF, DF, NT and AC: the kernel's Rust code
     // assumes DF=0 (rep movs/stos) and must not single-step or alignment-check.
+    // Blocking waits (pause, timer waits) re-enable IF around their loop.
     wrmsr(IA32_FMASK, RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_NT | RFLAGS_AC);
     // SAFETY: written once here, before the first `syscall`; read only by
     // `syscall_entry`.

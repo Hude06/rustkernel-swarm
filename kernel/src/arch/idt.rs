@@ -270,6 +270,9 @@ pub fn timer_init() {
         asm!("out 0xa1, al", in("al") 0x01u8, options(nomem, nostack, preserves_flags));
         asm!("out 0x21, al", in("al") 0xfeu8, options(nomem, nostack, preserves_flags)); // unmask IRQ0 only
         asm!("out 0xa1, al", in("al") 0xffu8, options(nomem, nostack, preserves_flags));
+        // Enable maskable interrupts so the PIT (IRQ0) actually fires; without
+        // this the alarm/itimer SIGALRM never arrives and pause() hangs.
+        asm!("sti", options(nomem, nostack, preserves_flags));
     }
 }
 
