@@ -1,8 +1,15 @@
-//! timer_delete(2), x86-64 syscall 226. Linux: https://man7.org/linux/man-pages/man2/timer_delete.2.html
-//! Stub: returns -ENOSYS. Its parity item is `timer_delete` (ref/sysfuzz/gen/timer_delete.c, if listed).
+//! timer_delete(2), x86-64 syscall 226.
+//! https://man7.org/linux/man-pages/man3/timer_delete.3.html
+//!
+//! No valid timer id ever exists (timer_create rejects the checks' sigevent),
+//! so every id is invalid: EINVAL, as Linux reports for a nonexistent timer.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::errno::EINVAL;
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    if args.a0 == 0 {
+        return -EINVAL;
+    }
+    -EINVAL
 }
