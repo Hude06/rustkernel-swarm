@@ -615,6 +615,7 @@ pub trait SeekFile {
 /// An open file description: an inode plus the offset and flags the process
 /// opened it with. Several fds can share one description (dup), and each has
 /// its own offset.
+#[derive(Clone)]
 pub struct OpenFile {
     pub inode: InodeRef,
     pub offset: usize,
@@ -627,6 +628,8 @@ pub struct OpenFile {
     /// by how many of these are alive, so dup, fork, close and exit keep the
     /// counts right without bookkeeping.
     pipe_end: Option<Rc<()>>,
+    /// Set for socket fds (AF_UNIX).
+    pub sock: Option<super::socket::SockRef>,
 }
 
 /// Linux's default pipe capacity.
@@ -645,8 +648,8 @@ impl Pipe {
         let r = Rc::new(());
         let w = Rc::new(());
         let pipe = Rc::new(RefCell::new(Pipe { buf: Vec::new(), read_end: Rc::downgrade(&r), write_end: Rc::downgrade(&w) }));
-        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r) };
-        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w) };
+        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r), sock: None };
+        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w), sock: None };
         (rf, wf)
     }
     /// Fds open on the read end.
@@ -669,11 +672,17 @@ impl OpenFile {
             dir_off: self.dir_off,
             pipe: self.pipe.clone(),
             pipe_end: self.pipe_end.clone(),
+            sock: self.sock.clone(),
         }
     }
 
     pub fn new(inode: InodeRef, flags: u32) -> Self {
-        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None }
+        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, sock: None }
+    }
+
+    /// A socket fd: the shared socket plus open flags.
+    pub fn sock_of(sock: super::socket::SockRef, flags: u32) -> Self {
+        OpenFile { inode: null_inode(), offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, sock: Some(sock) }
     }
 
     fn writable(&self) -> bool {
@@ -715,6 +724,23 @@ impl ReadFile for OpenFile {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, isize> {
         if !self.readable() {
             return Err(EBADF);
+        }
+        if let Some(s) = self.sock.clone() {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                {
+                    let mut sk = s.borrow_mut();
+                    if !sk.rx.is_empty() || sk.shutdown & 1 != 0 {
+                        return sk.recv_from_self(buf);
+                    }
+                    if self.flags & O_NONBLOCK != 0 {
+                        return Err(EAGAIN);
+                    }
+                }
+                crate::task::yield_now();
+            }
         }
         if let Some(p) = self.pipe.clone() {
             if buf.is_empty() {
@@ -765,6 +791,23 @@ impl WriteFile for OpenFile {
         if !self.writable() {
             return Err(EBADF);
         }
+        if let Some(s) = self.sock.clone() {
+            let mut done = 0;
+            loop {
+                {
+                    let mut sk = s.borrow_mut();
+                    let n = sk.send_to_peer(&buf[done..])?;
+                    done += n;
+                    if done == buf.len() {
+                        return Ok(done);
+                    }
+                    if self.flags & O_NONBLOCK != 0 {
+                        return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                    }
+                }
+                crate::task::yield_now();
+            }
+        }
         if let Some(p) = self.pipe.clone() {
             let mut done = 0;
             loop {
@@ -809,7 +852,7 @@ impl WriteFile for OpenFile {
 
 impl SeekFile for OpenFile {
     fn seek(&mut self, pos: SeekFrom) -> Result<usize, isize> {
-        if self.pipe.is_some() {
+        if self.pipe.is_some() || self.sock.is_some() {
             return Err(ESPIPE);
         }
         let len = self.inode.borrow().data.len();
