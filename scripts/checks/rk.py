@@ -1473,6 +1473,178 @@ def procfs():
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
+def preempt_timer_program(seed):
+    """A C source for milestone preempt-timer, generated from the seed.
+    Phase A: N CPU-bound children each spin ITER LCG iterations and send their
+    deterministic checksum through a pipe; the parent collects and prints them
+    in child order. Phase B: N children nap distinct seeded amounts and report
+    through pipes; the parent polls and prints the wake order. Phase C: a child
+    spins ~ITER2 iterations then prints 'C child'; the parent naps 30 ms then
+    prints 'C parent' — the parent's line must come FIRST, which only happens
+    with timer-driven preemption (a cooperative kernel runs the child to its
+    end first). Only stable values are printed: no pids, addresses or times."""
+    import random
+    r = random.Random(seed)
+    n_cpu = 2 + r.randrange(3)          # 2..4
+    iter_a = 1_000_000 + r.randrange(5) * 400_000
+    aseed = r.randrange(1 << 30)
+    n_sleep = 3 + r.randrange(3)        # 3..5
+    sbase, sstep = 40, 60
+    jit = r.randrange(25)
+    iter_c = 200_000_000
+    cseed = r.randrange(1 << 30)
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <poll.h>
+#include <time.h>
+#include <sys/wait.h>
+
+#define N_CPU {n_cpu}
+#define ITER_A {iter_a}L
+#define N_SLEEP {n_sleep}
+#define S_BASE {sbase}
+#define S_STEP {sstep}
+#define S_JIT {jit}
+#define ITER_C {iter_c}L
+
+static void nap(long ms) {{
+    struct timespec ts = {{ ms / 1000, (ms % 1000) * 1000000L }};
+    while (nanosleep(&ts, &ts) == -1) {{}}
+}}
+
+int main(void) {{
+    /* Phase A: CPU-bound children, deterministic checksums through pipes. */
+    int apipe[N_CPU][2];
+    pid_t cpids[N_CPU];
+    for (int i = 0; i < N_CPU; i++) {{
+        if (pipe(apipe[i]) != 0) return 90;
+        pid_t p = fork();
+        if (p < 0) return 91;
+        if (p == 0) {{
+            close(apipe[i][0]);
+            unsigned st = {aseed}u + (unsigned)i * 2654435761u;
+            unsigned sum = 0;
+            for (long k = 0; k < ITER_A; k++) {{ st = st * 1103515245u + 12345u; sum += st; }}
+            char buf[64];
+            int n = snprintf(buf, sizeof buf, "A %d %u\\n", i, sum);
+            ssize_t w = write(apipe[i][1], buf, (size_t)n);
+            (void)w;
+            close(apipe[i][1]);
+            _exit(0);
+        }}
+        close(apipe[i][1]);
+        cpids[i] = p;
+    }}
+    for (int i = 0; i < N_CPU; i++) {{
+        char buf[64];
+        ssize_t n = read(apipe[i][0], buf, sizeof buf - 1);
+        if (n > 0) {{ buf[n] = 0; fputs(buf, stdout); }}
+        else printf("A %d read-failed\\n", i);
+        close(apipe[i][0]);
+        int status;
+        if (wait4(cpids[i], &status, 0, NULL) < 0) printf("A %d wait-failed\\n", i);
+    }}
+    fflush(stdout);
+
+    /* Phase B: sleep ordering; children nap distinct amounts, parent polls. */
+    int spipe[N_SLEEP][2];
+    for (int i = 0; i < N_SLEEP; i++) {{
+        if (pipe(spipe[i]) != 0) return 92;
+        pid_t p = fork();
+        if (p < 0) return 93;
+        if (p == 0) {{
+            close(spipe[i][0]);
+            nap(S_BASE + i * S_STEP + S_JIT);
+            char c = (char)('0' + i);
+            ssize_t w = write(spipe[i][1], &c, 1);
+            (void)w;
+            close(spipe[i][1]);
+            _exit(0);
+        }}
+        close(spipe[i][1]);
+    }}
+    struct pollfd pf[N_SLEEP];
+    int left = N_SLEEP;
+    for (int i = 0; i < N_SLEEP; i++) {{ pf[i].fd = spipe[i][0]; pf[i].events = POLLIN; }}
+    while (left > 0) {{
+        int rv = poll(pf, N_SLEEP, 5000);
+        if (rv < 0) {{ printf("B poll-failed\\n"); break; }}
+        for (int i = 0; i < N_SLEEP && left > 0; i++) {{
+            if (pf[i].revents & POLLIN) {{
+                char c;
+                ssize_t n = read(pf[i].fd, &c, 1);
+                if (n == 1) printf("B %c\\n", c);
+                else printf("B %d read-failed\\n", i);
+                left--;
+                pf[i].fd = -1;
+            }}
+        }}
+    }}
+    for (int i = 0; i < N_SLEEP; i++) if (pf[i].fd >= 0) close(pf[i].fd);
+    fflush(stdout);
+
+    /* Phase C: the parent must wake from its nap BEFORE the spinner finishes.
+     * Without timer preemption the child's line comes first and the check fails. */
+    int cpipe[2];
+    if (pipe(cpipe) != 0) return 94;
+    pid_t sp = fork();
+    if (sp < 0) return 95;
+    if (sp == 0) {{
+        close(cpipe[0]);
+        unsigned st = {cseed}u;
+        unsigned long sum = 0;
+        for (long k = 0; k < ITER_C; k++) {{ st = st * 1103515245u + 12345u; sum += st; }}
+        (void)sum;
+        printf("C child\\n");
+        fflush(stdout);
+        close(cpipe[1]);
+        _exit(0);
+    }}
+    close(cpipe[1]);
+    nap(30);
+    printf("C parent\\n");
+    fflush(stdout);
+    char c;
+    ssize_t n = read(cpipe[0], &c, 1);
+    (void)n;
+    int status;
+    wait4(sp, &status, 0, NULL);
+    close(cpipe[0]);
+    return 0;
+}}
+'''
+
+
+@milestone
+def preempt_timer():
+    """A seeded glibc-static program forks CPU-bound children and sleepers; the
+    output (checksums, wake order, parent-before-child ordering) must match
+    Linux byte for byte. A kernel without timer preemption fails phase C."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = preempt_timer_program(seed)
+    prog = TMP / "pt-prog"
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
+    init = build_program("exec_pt.c")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/ptprog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(rb is not None, "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "preempt-timer output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
+
 def cmd_milestone(args):
     name = args[0]
     if name not in MILESTONES:
