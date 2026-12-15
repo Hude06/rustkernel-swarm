@@ -518,6 +518,11 @@ pub fn exit_current(status: i32) -> ! {
             t.ppid = 1;
         }
     }
+    // SAFETY: the Gone/Zombie transition and the switch away must not be
+    // preempted by the timer, or the exiting task can be resumed later and
+    // hit the "never resumed" unreachable. The task we switch to re-enables
+    // IF in its own yield_now.
+    unsafe { core::arch::asm!("cli", options(nomem, preserves_flags)) };
     if auto_reap {
         // clone(2) with exit_signal 0: no signal, not waitable by the parent.
         // Mark it Gone: wait4/waitid skip it (parent sees ECHILD) and the
