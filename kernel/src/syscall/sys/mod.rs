@@ -143,6 +143,7 @@ pub mod fstatfs;
 pub mod sysfs;
 pub mod getpriority;
 pub mod setpriority;
+pub mod sched_common;
 pub mod sched_setparam;
 pub mod sched_getparam;
 pub mod sched_setscheduler;
