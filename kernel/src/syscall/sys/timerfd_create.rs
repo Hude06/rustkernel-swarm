@@ -1,23 +1,21 @@
 //! timerfd_create(2), x86-64 syscall 283. Linux: https://man7.org/linux/man-pages/man2/timerfd_create.2.html
-//!
-//! Creates a timer fd. The clock id is validated as for `clock_gettime`; the
-//! flags accept TFD_CLOEXEC and TFD_NONBLOCK. The timer is not armed here
-//! (timerfd_settime does that), so the fd is a plain description that reads as
-//! an empty timer and can be closed.
 
-use crate::fs::vfs::{null_inode, OpenFile, O_CLOEXEC, O_NONBLOCK};
-use crate::syscall::errno::EINVAL;
-use crate::syscall::{proc, Args};
+use crate::fs::vfs::{EvKind, O_CLOEXEC, O_NONBLOCK};
+use crate::syscall::{errno::*, proc, Args};
+
+/// TFD_CLOEXEC | TFD_NONBLOCK.
+pub const TFD_VALID: u32 = 0x80000 | 0x800;
 
 pub fn call(args: &Args) -> isize {
-    let clk = args.a0 as i64;
+    let clock = args.a0 as i64;
     let flags = args.a1 as u32;
-    if !(matches!(clk, 0..=9) || clk == 11) {
+    if flags & !TFD_VALID != 0 {
         return -EINVAL;
     }
-    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+    // Linux rejects clock ids its clock lookup does not know (0..=10 on 6.12).
+    if clock < 0 || clock > 10 {
         return -EINVAL;
     }
-    let fd = proc::with(|p| p.fds.insert(OpenFile::new(null_inode(), flags)));
-    fd as isize
+    let of = crate::fs::vfs::OpenFile::new_event(EvKind::Timer, flags & (O_NONBLOCK | O_CLOEXEC), 0, false, 0);
+    proc::with(|p| p.fds.insert(of) as isize)
 }

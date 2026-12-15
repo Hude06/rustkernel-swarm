@@ -1,8 +1,7 @@
 //! signalfd(2), x86-64 syscall 282. Linux: https://man7.org/linux/man-pages/man2/signalfd.2.html
-//! Stub: returns -ENOSYS. Its parity item is `signalfd` (ref/sysfuzz/gen/signalfd.c, if listed).
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    super::signalfd4::signalfd4(args.a0 as i64, args.a1, args.a2, 0)
 }
