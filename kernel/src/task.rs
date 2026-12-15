@@ -30,6 +30,10 @@ pub enum State {
     Runnable,
     /// Exited; holds the wait status (`code << 8`, or the signal number).
     Zombie(i32),
+    /// Auto-reaped on exit (clone(2) with exit_signal 0): not waitable, not
+    /// schedulable. The task lingers (init never reaps it) but wait4/waitid
+    /// skip it, so the parent sees ECHILD.
+    Gone,
 }
 
 pub struct Task {
@@ -47,6 +51,10 @@ pub struct Task {
     pub exe: String,
     /// CLONE_CHILD_CLEARTID: zeroed when the task exits.
     pub clear_child_tid: usize,
+    /// The signal sent to the parent when this task exits (clone(2)'s low
+    /// flag bits). 0 means "no signal": the task is auto-reaped on exit and
+    /// is not waitable, as Linux's clone(2) with exit_signal 0 behaves.
+    pub exit_signal: i32,
 }
 
 impl Task {
@@ -166,6 +174,7 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         files: Box::new(files),
         exe: String::from("/init"),
         clear_child_tid: 0,
+        exit_signal: SIGCHLD as i32,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
@@ -190,6 +199,9 @@ pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
+/// SIGCHLD: the exit signal fork(2)/vfork(2) give their child (clone(2) carries
+/// it in the low flag bits instead).
+pub const SIGCHLD: u64 = 17;
 
 /// fork/vfork/clone: a new process copying the running one. Memory is copied
 /// eagerly (CLONE_VM is treated as a copy too: vfork children only exec or
@@ -226,6 +238,7 @@ pub fn fork(flags: u64, newsp: usize, ptid: usize, ctid: usize, tls: u64) -> isi
         files,
         exe: parent.exe.clone(),
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
+        exit_signal: (flags & 0xff) as i32,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
@@ -258,13 +271,25 @@ pub fn exit_current(status: i32) -> ! {
     // Close every fd now so pipe readers see EOF; memory goes when reaped
     // (its page tables are still loaded in CR3 until the switch below).
     me.files.fds = crate::fs::vfs::FdTable::new();
-    me.state = State::Zombie(status);
     let my_pid = me.pid;
+    let auto_reap = me.exit_signal == 0;
     for t in tasks().iter_mut() {
         if t.ppid == my_pid {
             t.ppid = 1;
         }
     }
+    if auto_reap {
+        // clone(2) with exit_signal 0: no signal, not waitable by the parent.
+        // Mark it Gone: wait4/waitid skip it (parent sees ECHILD) and the
+        // scheduler never picks it. It is never freed (init does not reap).
+        current().state = State::Gone;
+        match pick_next() {
+            Some(i) => switch_to(i),
+            None => crate::halt(),
+        }
+        unreachable!("a gone task is never resumed")
+    }
+    current().state = State::Zombie(status);
     match pick_next() {
         Some(i) => switch_to(i),
         None => crate::halt(), // nothing left to run
@@ -291,7 +316,7 @@ pub fn wait4(pid: i64, wstatus: usize, options: usize, rusage: usize) -> isize {
     }
     let me = current_pid();
     loop {
-        let matches = |t: &Task| t.ppid == me && (pid <= 0 || t.pid as i64 == pid);
+        let matches = |t: &Task| t.ppid == me && !matches!(t.state, State::Gone) && (pid <= 0 || t.pid as i64 == pid);
         let ts = tasks();
         if !ts.iter().any(|t| matches(t)) {
             return -ECHILD;
@@ -338,7 +363,7 @@ pub fn waitid(which: i32, upid: i32, infop: usize, options: usize, ru: usize) ->
     }
     let me = current_pid();
     loop {
-        let matches = |t: &Task| t.ppid == me && (which != 1 || t.pid as i32 == upid);
+        let matches = |t: &Task| t.ppid == me && !matches!(t.state, State::Gone) && (which != 1 || t.pid as i32 == upid);
         let ts = tasks();
         if !ts.iter().any(|t| matches(t)) {
             return -ECHILD;
