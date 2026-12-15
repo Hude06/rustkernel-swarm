@@ -19,8 +19,8 @@ pub fn call(args: &Args) -> isize {
         if flag & IPC_CREAT == 0 {
             return -ENOENT as isize;
         }
-        let id = ns.next_msg;
-        ns.next_msg += 1;
+        let live: alloc::vec::Vec<i32> = ns.msgs.iter().map(|q| q.id).collect();
+        let id = ipc::alloc_ipc_id(&live, &mut ns.id_msg);
         ns.msgs.push(ipc::MsgQ { id, key, msgs: alloc::vec::Vec::new() });
         id as isize
     })

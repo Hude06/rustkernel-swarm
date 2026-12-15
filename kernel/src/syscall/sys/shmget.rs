@@ -20,8 +20,8 @@ pub fn call(args: &Args) -> isize {
         if flag & IPC_CREAT == 0 {
             return -EINVAL as isize;
         }
-        let id = ns.next_shm;
-        ns.next_shm += 1;
+        let live: alloc::vec::Vec<i32> = ns.shms.iter().map(|s| s.id).collect();
+        let id = ipc::alloc_ipc_id(&live, &mut ns.id_shm);
         ns.shms.push(ipc::ShmSeg { id, key, size, attached: 0 });
         id as isize
     })

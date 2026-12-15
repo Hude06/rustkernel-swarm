@@ -23,8 +23,8 @@ pub fn call(args: &Args) -> isize {
         if flag & IPC_CREAT == 0 {
             return -EINVAL as isize;
         }
-        let id = ns.next_sem;
-        ns.next_sem += 1;
+        let live: alloc::vec::Vec<i32> = ns.sems.iter().map(|s| s.id).collect();
+        let id = ipc::alloc_ipc_id(&live, &mut ns.id_sem);
         ns.sems.push(ipc::SemSet { id, key, vals: alloc::vec![0i32; nsems] });
         id as isize
     })
