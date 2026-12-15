@@ -69,6 +69,8 @@ pub struct SigState {
     pub pending: u64,
     /// si_code per signal (what the last send recorded).
     pub codes: [i32; NSIG],
+    /// The sender of the last pending signal (si_pid).
+    pub from: u32,
     /// Last SIGCHLD: the exiting child's pid and wait status.
     pub chld_pid: u32,
     pub chld_status: i32,
@@ -77,7 +79,7 @@ pub struct SigState {
 
 impl SigState {
     pub fn new() -> Self {
-        SigState { actions: [SigAction::default(); NSIG], mask: 0, pending: 0, codes: [0; NSIG], chld_pid: 0, chld_status: 0, altstack: AltStack::disabled() }
+        SigState { actions: [SigAction::default(); NSIG], mask: 0, pending: 0, codes: [0; NSIG], from: 0, chld_pid: 0, chld_status: 0, altstack: AltStack::disabled() }
     }
 
     /// What `execve` does: caught signals go back to SIG_DFL (ignored ones stay ignored, and

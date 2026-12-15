@@ -2,7 +2,7 @@
 //!
 //! Sends a signal to the thread (here: process) `tid`.
 
-use crate::signal::deliver::{self, SI_USER};
+use crate::signal::deliver::{self, SI_TKILL};
 use crate::syscall::errno::{ESRCH, EINVAL};
 use crate::syscall::Args;
 
@@ -11,7 +11,7 @@ pub fn call(args: &Args) -> isize {
     if sig == 0 || sig > 64 {
         return -EINVAL;
     }
-    match deliver::send(tid as u32, sig as usize, SI_USER, None) {
+    match deliver::send(tid as u32, sig as usize, SI_TKILL, None) {
         Ok(()) => {
             if sig == 18 {
                 crate::task::wake_stopped(tid as u32);

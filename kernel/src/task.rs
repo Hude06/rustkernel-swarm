@@ -113,6 +113,7 @@ pub fn add_pending(pid: u32, sig: usize, code: i32, chld: Option<(u32, i32)>) {
     if let Some(i) = index_of(pid) {
         tasks()[i].mem.sig.pending |= bit;
         tasks()[i].mem.sig.codes[sig - 1] = code;
+        tasks()[i].mem.sig.from = current_pid();
         if let Some((cpid, st)) = chld {
             tasks()[i].mem.sig.chld_pid = cpid;
             tasks()[i].mem.sig.chld_status = st;

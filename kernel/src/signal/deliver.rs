@@ -61,9 +61,7 @@ const _: () = assert!(size_of::<SigFrame>() == 272);
 pub fn ensure_tramp() {
     proc::with(|p| {
         if p.vm.find(TRAMP_VA).is_none() {
-            if p.vm.map_anonymous(TRAMP_VA, 4096, PROT_READ | PROT_EXEC).is_ok() {
-                p.vm.write_bytes(TRAMP_VA, TRAMP_CODE);
-            }
+            let _ = p.vm.map_anonymous(TRAMP_VA, 4096, PROT_READ | PROT_EXEC).is_ok() && p.vm.write_bytes(TRAMP_VA, TRAMP_CODE);
         }
     });
 }
@@ -99,31 +97,31 @@ pub fn would_restart() -> bool {
 
 /// Take the lowest ready signal out of the pending set and return its action,
 /// si_code and (for SIGCHLD) the child's pid/status.
-fn take(sig: usize) -> (SigAction, i32, u32, i32) {
+fn take(sig: usize) -> (SigAction, i32, u32, u32, i32) {
     proc::with(|p| {
         p.sig.pending &= !bit(sig);
         let act = p.sig.actions[sig - 1];
-        (act, p.sig.codes[sig - 1], p.sig.chld_pid, p.sig.chld_status)
+        (act, p.sig.codes[sig - 1], p.sig.from, p.sig.chld_pid, p.sig.chld_status)
     })
 }
 
 /// Fill the 128-byte siginfo for `sig`.
-fn fill_siginfo(f: &mut SigFrame, sig: usize, code: i32, chld_pid: u32, chld_status: i32) {
+fn fill_siginfo(f: &mut SigFrame, sig: usize, code: i32, from: u32, chld_pid: u32, chld_status: i32) {
     let si = &mut f.siginfo;
-    si[0] = sig as u64; // ssi_signo
-    si[1] = 0; // ssi_errno
-    si[2] = code as u32 as u64; // ssi_code (int)
+    si[0] = sig as u64; // ssi_signo (int) + ssi_errno (int) = 0
+    si[1] = code as u32 as u64; // ssi_code (int) at byte 8
     if sig == 17 {
         // SIGCHLD: _sifields._sigchld at byte 16: si_pid, si_uid, si_status.
-        si[2] = CLD_EXITED as u32 as u64;
-        si[3] = chld_pid as u64; // si_pid (u32) | si_uid (u32) = 0
-        si[4] = chld_status as u64;
+        si[2] = chld_pid as u64; // si_pid (u32) | si_uid (u32) = 0
+        si[3] = chld_status as u64;
+    } else {
+        si[2] = from as u64; // si_pid (u32) | si_uid (u32) = 0
     }
 }
 
 /// Build the frame for `sig`/`act` below `sp` and return its address, or None
 /// if the user stack would not take it.
-fn build(sig: usize, act: SigAction, code: i32, chld_pid: u32, chld_status: i32, kf: &UserFrame, sp: u64, mask: u64) -> Option<(u64, SigFrame)> {
+fn build(sig: usize, act: SigAction, code: i32, from: u32, chld_pid: u32, chld_status: i32, kf: &UserFrame, sp: u64, mask: u64) -> Option<(u64, SigFrame)> {
     let mut f = SigFrame {
         restorer: TRAMP_VA as u64,
         ..Default::default()
@@ -135,7 +133,7 @@ fn build(sig: usize, act: SigAction, code: i32, chld_pid: u32, chld_status: i32,
     f.rip = kf.rip;
     f.rsp = kf.rsp;
     if act.flags & SA_SIGINFO != 0 {
-        fill_siginfo(&mut f, sig, code, chld_pid, chld_status);
+        fill_siginfo(&mut f, sig, code, from, chld_pid, chld_status);
     }
     if act.flags & SA_NODEFER == 0 {
         f.oldmask = mask;
@@ -174,7 +172,8 @@ fn deliver_to(kf: &mut UserFrame) -> bool {
     let Some(sig) = pick() else {
         return false;
     };
-    let (act, code, chld_pid, chld_status) = take(sig);
+    let (act, code, from, chld_pid, chld_status) = take(sig);
+    crate::println!("dbg deliver: sig={} flags={:x} code={} from={} handler={:x}", sig, act.flags, code, from, act.handler);
     if act.handler == SIG_IGN {
         return true;
     }
@@ -185,7 +184,7 @@ fn deliver_to(kf: &mut UserFrame) -> bool {
     ensure_tramp();
     let sp = frame_sp(&act, kf);
     let mask = proc::with(|p| p.sig.mask);
-    let Some((sp, f)) = build(sig, act, code, chld_pid, chld_status, kf, sp, mask) else {
+    let Some((sp, f)) = build(sig, act, code, from, chld_pid, chld_status, kf, sp, mask) else {
         return false;
     };
     let bytes = unsafe {
@@ -234,7 +233,7 @@ pub fn deliver_isr(f: &mut crate::arch::idt::Frame) {
     let Some(sig) = pick() else {
         return;
     };
-    let (act, code, chld_pid, chld_status) = take(sig);
+    let (act, code, from, chld_pid, chld_status) = take(sig);
     if act.handler == SIG_IGN {
         return;
     }
@@ -264,7 +263,7 @@ pub fn deliver_isr(f: &mut crate::arch::idt::Frame) {
     };
     let mask = proc::with(|p| p.sig.mask);
     let sp = frame_sp(&act, &view);
-    let Some((sp, fr)) = build(sig, act, code, chld_pid, chld_status, &view, sp, mask) else {
+    let Some((sp, fr)) = build(sig, act, code, from, chld_pid, chld_status, &view, sp, mask) else {
         return;
     };
     let bytes = unsafe {
@@ -293,7 +292,7 @@ pub fn deliver_isr(f: &mut crate::arch::idt::Frame) {
 /// `rt_sigreturn`: restore the frame the trampoline points at and re-run a
 /// restarted syscall.
 pub fn sigreturn() -> isize {
-    let base = (asys::user_rsp() as usize).wrapping_sub(size_of::<SigFrame>());
+    let base = (asys::user_rsp() as usize).wrapping_sub(8);
     let mut f = SigFrame::default();
     if uaccess::copy_from_user(&mut f as *mut SigFrame as *mut u8, base, size_of::<SigFrame>()) != 0 {
         return -EFAULT;
