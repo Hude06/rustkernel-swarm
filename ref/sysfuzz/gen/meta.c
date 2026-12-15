@@ -332,7 +332,7 @@ GEN(getdents) {
             if (!dot && cnt < 64) {
                 size_t L = strlen_(nm); if (L > 39) L = 39;
                 for (size_t j = 0; j < L; j++) names[cnt][j] = nm[j];
-                names[cnt][L] = 0; types[cnt] = 0; cnt++;
+                names[cnt][L] = 0; types[cnt] = e[reclen - 1]; cnt++;
             }
             if (!reclen) break;
             off += reclen;
@@ -347,7 +347,7 @@ GEN(getdents) {
                     u8 tt = types[a]; types[a] = types[b]; types[b] = tt;
                 }
             }
-        for (int a = 0; a < cnt; a++) { puts_("  "); puts_(names[a]); putc_('\n'); }
+        for (int a = 0; a < cnt; a++) { puts_("  "); puts_(names[a]); puts_(" type="); putu(types[a]); putc_('\n'); }
         sc1(NR_close, fd);
     }
     show("getdents(77)", sc3(MT_NR_getdents, 77, (u8[144]){0}, 100));

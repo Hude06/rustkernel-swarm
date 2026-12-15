@@ -1,10 +1,11 @@
 //! getdents(2), x86-64 syscall 78. Linux: https://man7.org/linux/man-pages/man2/getdents.2.html
 //!
-//! The legacy directory read. The reference kernel's linux_dirent has no
-//! d_type byte: d_ino @0, d_off @8, d_reclen @16 (u16), d_name @18. The
-//! record length is (19 + len + 1 + 7) & !7, the same 8-byte alignment
-//! getdents64 uses. "." and ".." are listed first, then the children sorted
-//! by name. A non-directory fd is ENOTDIR; an invalid fd is EBADF.
+//! The legacy directory read. Records are linux_dirent: d_ino @0, d_off @8,
+//! d_reclen @16 (u16), d_name @18, and d_type in the LAST byte of the record
+//! (e[reclen-1]), as Linux's legacy getdents(2) does. The record length is
+//! (19 + len + 1 + 7) & !7, the same 8-byte alignment getdents64 uses.
+//! "." and ".." are listed first, then the children sorted by name. A
+//! non-directory fd is ENOTDIR; an invalid fd is EBADF.
 
 extern crate alloc;
 
@@ -13,6 +14,7 @@ use alloc::vec::Vec;
 
 use crate::fs::vfs::InodeKind;
 use crate::syscall::errno::ENOTDIR;
+use crate::syscall::sys::getdents64::dtype;
 use crate::syscall::{proc, Args};
 use crate::uaccess;
 
@@ -53,7 +55,7 @@ pub fn call(args: &Args) -> isize {
         let mut off = 0usize;
         let mut rel = 0usize;
         let mut next_off = 1u64;
-        for (name, _child) in &entries {
+        for (name, child) in &entries {
             let reclen = (19 + name.len() + 1 + 7) & !7usize;
             if off < start {
                 off += reclen;
@@ -63,13 +65,18 @@ pub fn call(args: &Args) -> isize {
             if rel + reclen > count {
                 break;
             }
-            // d_ino @0, d_off @8, d_reclen @16, d_name @18 (no d_type byte).
+            // d_ino @0, d_off @8, d_reclen @16, d_name @18, d_type @reclen-1.
             out[rel..rel + 8].copy_from_slice(&0u64.to_ne_bytes());
             out[rel + 8..rel + 16].copy_from_slice(&next_off.to_ne_bytes());
             out[rel + 16..rel + 18].copy_from_slice(&(reclen as u16).to_ne_bytes());
             let nb = name.as_bytes();
             out[rel + 18..rel + 18 + nb.len()].copy_from_slice(nb);
             out[rel + 18 + nb.len()] = 0;
+            let t = {
+                let c = child.borrow();
+                dtype(&c.kind, c.mode)
+            };
+            out[rel + reclen - 1] = t;
             rel += reclen;
             off += reclen;
             next_off += 1;
