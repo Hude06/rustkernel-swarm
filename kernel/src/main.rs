@@ -110,7 +110,7 @@ fn run_init(data: &[u8], files: syscall::proc::Proc) -> ! {
         Ok(a) => a,
         Err(_) => halt(),
     };
-    let loaded = match exec::load(&mut vm, data, &[b"/init"], &[b"HOME=/", b"TERM=linux"], b"/init") {
+    let loaded = match exec::load(&mut vm, data, None, &[b"/init"], &[b"HOME=/", b"TERM=linux"], b"/init") {
         Ok(l) => l,
         Err(e) => {
             println!("rustkernel: exec /init failed: {e:?}");
