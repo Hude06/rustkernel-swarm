@@ -28,6 +28,8 @@ const KSTACK_WORDS: usize = 32 * 1024 / 16;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     Runnable,
+    /// Stopped by SIGSTOP; runs again on SIGCONT.
+    Stopped,
     /// Exited; holds the wait status (`code << 8`, or the signal number).
     Zombie(i32),
     /// Auto-reaped on exit (clone(2) with exit_signal 0): not waitable, not
@@ -53,6 +55,12 @@ pub struct Task {
     pub argv: Vec<Vec<u8>>,
     /// CLONE_CHILD_CLEARTID: zeroed when the task exits.
     pub clear_child_tid: usize,
+    /// ITIMER_REAL/alarm: microseconds left (0 = off), decremented by the
+    /// timer interrupt; reaching 0 sends SIGALRM.
+    pub timer_us: u64,
+    /// A blocked syscall to re-run after the handler of an SA_RESTART signal
+    /// returns (rt_sigreturn re-dispatches it).
+    pub restart: Option<(u64, crate::syscall::Args)>,
     /// The tick at which a sleeping task wakes (0: not sleeping).
     pub sleep_ticks: u64,
     /// The signal sent to the parent when this task exits (clone(2)'s low
@@ -73,7 +81,6 @@ static mut CURRENT: u32 = 0;
 static mut NEXT_PID: u32 = 1;
 /// Where the boot context's RSP goes when /init first runs (never resumed).
 static mut BOOT_RSP: usize = 0;
-
 #[allow(static_mut_refs)]
 fn tasks() -> &'static mut Vec<Box<Task>> {
     // SAFETY: single CPU, no preemption: only one kernel path runs at a time.
@@ -82,6 +89,97 @@ fn tasks() -> &'static mut Vec<Box<Task>> {
 
 fn index_of(pid: u32) -> Option<usize> {
     tasks().iter().position(|t| t.pid == pid)
+}
+
+/// True when a task with this pid exists.
+pub fn has_pid(pid: u32) -> bool {
+    index_of(pid).is_some()
+}
+
+/// Add `sig` to task `pid`'s pending set (recording si_code and, for SIGCHLD,
+/// the child's pid/status). SIGKILL on a task that is not running terminates
+/// it at once, as Linux does.
+pub fn add_pending(pid: u32, sig: usize, code: i32, chld: Option<(u32, i32)>) {
+    let bit = 1u64 << (sig - 1);
+    if sig == crate::signal::SIGKILL && pid != current_pid() {
+        if let Some(i) = index_of(pid) {
+            let t = &mut tasks()[i];
+            t.state = State::Zombie(sig as i32);
+            for t2 in tasks().iter_mut() {
+                if t2.ppid == pid {
+                    t2.ppid = 1;
+                }
+            }
+        }
+        return;
+    }
+    if let Some(i) = index_of(pid) {
+        tasks()[i].mem.sig.pending |= bit;
+        tasks()[i].mem.sig.codes[sig - 1] = code;
+        tasks()[i].mem.sig.from = current_pid();
+        if let Some((cpid, st)) = chld {
+            tasks()[i].mem.sig.chld_pid = cpid;
+            tasks()[i].mem.sig.chld_status = st;
+        }
+    }
+}
+
+/// The running task's restart block (SA_RESTART), taken.
+pub fn take_restart() -> Option<(u64, crate::syscall::Args)> {
+    current().restart.take()
+}
+
+/// Record a syscall to re-run after the next handler returns.
+pub fn set_restart(nr: u64, args: crate::syscall::Args) {
+    current().restart = Some((nr, args));
+}
+
+/// One timer tick (10 ms at the 100 Hz PIT): count every task's
+/// ITIMER_REAL/alarm down and send SIGALRM when it reaches zero.
+pub fn tick_timers() {
+    for t in tasks().iter_mut() {
+        if t.timer_us > 0 {
+            t.timer_us = t.timer_us.saturating_sub(10_000);
+            if t.timer_us == 0 {
+                crate::signal::deliver::send(t.pid, 14, crate::signal::deliver::SI_USER, None).ok();
+            }
+        }
+    }
+}
+
+/// Stop the running task (SIGSTOP default action); never returns until
+/// SIGCONT.
+pub fn stop_current() -> ! {
+    current().state = State::Stopped;
+    match pick_next() {
+        Some(i) => switch_to(i),
+        None => crate::halt(),
+    }
+    unreachable!("a stopped task is never resumed here")
+}
+
+/// Wake every task stopped on `sig == SIGCONT` delivery: called by kill.
+pub fn wake_stopped(pid: u32) {
+    if let Some(i) = index_of(pid) {
+        if tasks()[i].state == State::Stopped {
+            tasks()[i].state = State::Runnable;
+        }
+    }
+}
+
+/// kill(2) target selection: pid > 0 is that process, pid == 0 the caller's
+/// process group, pid < 0 the group -pid. Empty when no task matches.
+pub fn signal_group(pid: i64) -> Vec<u32> {
+    let ts = tasks();
+    if pid > 0 {
+        return ts.iter().filter(|t| t.pid as i64 == pid).map(|t| t.pid).collect();
+    }
+    let want = if pid == 0 {
+        index_of(current_pid()).map_or(0, |i| ts[i].mem.pgid)
+    } else {
+        (-pid) as u32
+    };
+    ts.iter().filter(|t| t.mem.pgid == want).map(|t| t.pid).collect()
 }
 
 /// The running task's pid (Linux's tgid; also its tid).
@@ -221,12 +319,21 @@ fn pick_next() -> Option<usize> {
 /// timer tick.
 pub fn yield_now() {
     loop {
-        if let Some(i) = pick_next() {
+        // cli spans pick_next AND switch_to so the timer cannot preempt
+        // between them. Otherwise a task picked here could exit (become a
+        // zombie) before we switch to it, and we would resume a zombie and
+        // hit the "never resumed" unreachable. The target re-enables IF when
+        // it is switched back to (right after its own switch_to returns).
+        unsafe { core::arch::asm!("cli", options(nomem, preserves_flags)) };
+        let picked = pick_next();
+        if let Some(i) = picked {
             switch_to(i);
+            unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
             return;
         }
+        unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
         // SAFETY: interrupts on so the PIT wakes us; hlt returns on any IRQ.
-        unsafe { core::arch::asm!("sti", "hlt", options(nomem, preserves_flags)) };
+        unsafe { core::arch::asm!("hlt", options(nomem, preserves_flags)) };
     }
 }
 
@@ -234,6 +341,12 @@ pub fn yield_now() {
 fn ticks() -> u64 {
     // SAFETY: single CPU; only the timer handler and syscall context touch it.
     unsafe { TICKS }
+}
+
+/// The monotonic millisecond clock derived from the 100 Hz PIT ticks; the
+/// nanosleep/clock_nanosleep deadlines are measured against it.
+pub fn ticks_ms() -> u64 {
+    ticks() * 10
 }
 
 /// Sleep for `n` ticks (the timer wakes the task).
@@ -254,6 +367,7 @@ pub fn timer_tick() {
         TICKS += 1;
         SLICE -= 1;
     }
+    tick_timers();
     let now = ticks();
     let ts = tasks();
     for t in ts.iter_mut() {
@@ -265,8 +379,13 @@ pub fn timer_tick() {
     let slice = unsafe { SLICE };
     if slice == 0 {
         unsafe { SLICE = SLICE_N };
-        if let Some(i) = pick_next() {
-            switch_to(i);
+        // Only preempt a runnable task: switching away from a task that is
+        // exiting (Zombie/Gone) would resume it later and hit the
+        // "never resumed" unreachable.
+        if current().state == State::Runnable {
+            if let Some(i) = pick_next() {
+                switch_to(i);
+            }
         }
     }
 }
@@ -292,6 +411,8 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         exe: String::from("/init"),
         argv: alloc::vec![Vec::from("/init")],
         clear_child_tid: 0,
+        timer_us: 0,
+        restart: None,
         sleep_ticks: 0,
         exit_signal: SIGCHLD as i32,
     });
@@ -358,6 +479,8 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         exe: parent.exe.clone(),
         argv: parent.argv.clone(),
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
+        timer_us: 0,
+        restart: None,
         sleep_ticks: 0,
         exit_signal,
     });
@@ -393,12 +516,19 @@ pub fn exit_current(status: i32) -> ! {
     // (its page tables are still loaded in CR3 until the switch below).
     me.files.fds = crate::fs::vfs::FdTable::new();
     let my_pid = me.pid;
-    let auto_reap = me.exit_signal == 0;
+    let parent_pid = me.ppid;
+    let exit_signal = me.exit_signal;
+    let auto_reap = exit_signal == 0;
     for t in tasks().iter_mut() {
         if t.ppid == my_pid {
             t.ppid = 1;
         }
     }
+    // SAFETY: the Gone/Zombie transition and the switch away must not be
+    // preempted by the timer, or the exiting task can be resumed later and
+    // hit the "never resumed" unreachable. The task we switch to re-enables
+    // IF in its own yield_now.
+    unsafe { core::arch::asm!("cli", options(nomem, preserves_flags)) };
     if auto_reap {
         // clone(2) with exit_signal 0: no signal, not waitable by the parent.
         // Mark it Gone: wait4/waitid skip it (parent sees ECHILD) and the
@@ -411,6 +541,10 @@ pub fn exit_current(status: i32) -> ! {
         unreachable!("a gone task is never resumed")
     }
     current().state = State::Zombie(status);
+    if exit_signal != 0 {
+        // SIGCHLD to the parent (Linux's wake_up_parent after change_pid).
+        add_pending(parent_pid, exit_signal as usize, crate::signal::deliver::CLD_EXITED, Some((my_pid, status)));
+    }
     match pick_next() {
         Some(i) => switch_to(i),
         None => crate::halt(), // nothing left to run
@@ -461,6 +595,9 @@ pub fn wait4(pid: i64, wstatus: usize, options: usize, rusage: usize) -> isize {
         }
         if options & WNOHANG != 0 {
             return 0;
+        }
+        if crate::signal::deliver::sig_ready() {
+            return -EINTR;
         }
         if pick_next().map_or(true, |i| tasks()[i].pid == me) {
             // Nobody else can run: the children are all blocked forever.
@@ -519,6 +656,9 @@ pub fn waitid(which: i32, upid: i32, infop: usize, options: usize, ru: usize) ->
         }
         if options & WNOHANG != 0 {
             return 0;
+        }
+        if crate::signal::deliver::sig_ready() {
+            return -EINTR;
         }
         if pick_next().map_or(true, |i| tasks()[i].pid == me) {
             // Nobody else can run: the children are all blocked forever.

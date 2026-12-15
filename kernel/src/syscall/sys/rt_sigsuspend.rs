@@ -1,14 +1,13 @@
-//! rt_sigsuspend(2), x86-64 syscall 130. Linux: https://man7.org/linux/man-pages/man2/rt_sigsuspend.2.html
+//! rt_sigsuspend(2), x86-64 syscall 130. Linux: https://man7.org/linux/man-pages/man2/sigsuspend.2.html
 //!
-//! Atomically sets the signal mask and waits. The kernel is single-threaded:
-//! a pending, unblocked signal is acted on at once. A signal whose handler
-//! is the default and whose default action is to terminate ends the process,
-//! as Linux does; an ignored one is discarded. With nothing pending the call
-//! returns -EINTR rather than blocking forever.
+//! Atomically replaces the mask with `mask` and waits for a signal; when one
+//! is ready the mask is restored and the call returns -EINTR (the handler
+//! runs on the way back to user mode).
 
-use crate::signal::{self, SigAction};
 use crate::proc;
-use crate::syscall::{errno::*, Args};
+use crate::signal::UNBLOCKABLE;
+use crate::syscall::errno::{EFAULT, EINVAL, EINTR};
+use crate::syscall::Args;
 use crate::uaccess;
 
 pub fn call(args: &Args) -> isize {
@@ -21,19 +20,27 @@ pub fn call(args: &Args) -> isize {
     if uaccess::copy_from_user(set.as_mut_ptr(), mask, 8) != 0 {
         return -EFAULT;
     }
-    let newmask = u64::from_le_bytes(set) & !signal::UNBLOCKABLE;
-    crate::proc::with(|p| {
+    let newmask = u64::from_le_bytes(set) & !UNBLOCKABLE;
+    let old = proc::with(|p| {
+        let o = p.sig.mask;
         p.sig.mask = newmask;
-        let ready = p.sig.pending & !newmask;
-        if ready == 0 {
-            return -EINTR;
+        o
+    });
+    loop {
+        if crate::signal::deliver::sig_ready() {
+            break;
         }
-        let sig = ready.trailing_zeros() + 1;
-        p.sig.pending &= !signal::bit(sig as usize);
-        match p.sig.actions[(sig - 1) as usize].handler {
-            h if h == signal::SIG_IGN => 0,
-            h if h == signal::SIG_DFL => crate::task::exit_current(sig as i32),
-            _ => -EINTR,
-        }
-    })
+        crate::task::yield_now();
+    }
+    // Deliver the signal that woke us BEFORE restoring the blocked mask: the
+    // exit path would otherwise find it re-blocked and run the handler a
+    // syscall later, out of order with Linux. Stage the -EINTR we are about to
+    // return so the saved frame (and thus rax after the handler) is right.
+    {
+        let kf = unsafe { crate::arch::syscall::user_frame() };
+        kf.rax = (-EINTR) as u64;
+    }
+    crate::signal::deliver::deliver_now();
+    proc::with(|p| p.sig.mask = old);
+    -EINTR
 }
