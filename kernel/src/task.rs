@@ -274,6 +274,8 @@ pub fn exit_current(status: i32) -> ! {
 
 const WNOHANG: usize = 1;
 const WUNTRACED: usize = 2;
+const WSTOPPED: usize = 2;
+const WEXITED: usize = 4;
 const WCONTINUED: usize = 8;
 const WNOTHREAD: usize = 0x2000_0000;
 const WALL: usize = 0x4000_0000;
@@ -310,6 +312,64 @@ pub fn wait4(pid: i64, wstatus: usize, options: usize, rusage: usize) -> isize {
             let t = ts.remove(i);
             drop(t);
             return cpid as isize;
+        }
+        if options & WNOHANG != 0 {
+            return 0;
+        }
+        if pick_next().map_or(true, |i| tasks()[i].pid == me) {
+            // Nobody else can run: the children are all blocked forever.
+            return -ECHILD;
+        }
+        yield_now();
+    }
+}
+
+/// waitid(which, upid, infop, options, ru). Returns 0 after reaping one
+/// matching zombie and filling `infop` with a SIGCHLD/CLD_EXITED siginfo.
+pub fn waitid(which: i32, upid: i32, infop: usize, options: usize, ru: usize) -> isize {
+    if which != 0 && which != 1 && which != 2 {
+        return -EINVAL;
+    }
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WEXITED | WALL) != 0 {
+        return -EINVAL;
+    }
+    if options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
+        return -EINVAL;
+    }
+    let me = current_pid();
+    loop {
+        let matches = |t: &Task| t.ppid == me && (which != 1 || t.pid as i32 == upid);
+        let ts = tasks();
+        if !ts.iter().any(|t| matches(t)) {
+            return -ECHILD;
+        }
+        if let Some(i) = ts.iter().position(|t| matches(t) && matches!(t.state, State::Zombie(_))) {
+            let State::Zombie(status) = ts[i].state else { unreachable!() };
+            if infop != 0 {
+                // x86-64 siginfo: ssi_signo@0, ssi_errno@4, ssi_code@8,
+                // then _sifields at 16 (8-aligned): si_pid@16, si_uid@20,
+                // si_status@24. 128 bytes, zeroed like clear_siginfo().
+                let mut si = [0u8; 128];
+                si[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
+                si[8..12].copy_from_slice(&1i32.to_le_bytes()); // CLD_EXITED
+                si[16..20].copy_from_slice(&(ts[i].pid as i32).to_le_bytes());
+                si[20..24].copy_from_slice(&0i32.to_le_bytes()); // reporter uid
+                let code = if status & 0x7f != 0 { status & 0x7f } else { (status >> 8) & 0xff };
+                si[24..28].copy_from_slice(&(code as i32).to_le_bytes());
+                if crate::uaccess::copy_to_user(infop, si.as_ptr(), si.len()) != 0 {
+                    return -EFAULT;
+                }
+            }
+            if ru != 0 {
+                let z = [0u8; 144];
+                if crate::uaccess::copy_to_user(ru, z.as_ptr(), z.len()) != 0 {
+                    return -EFAULT;
+                }
+            }
+            // Reap: frees its memory, page tables and kernel stack.
+            let t = ts.remove(i);
+            drop(t);
+            return 0;
         }
         if options & WNOHANG != 0 {
             return 0;
