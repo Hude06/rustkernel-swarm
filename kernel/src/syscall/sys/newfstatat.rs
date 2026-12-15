@@ -22,7 +22,7 @@ pub fn call(args: &Args) -> isize {
     if flags & !VALID != 0 {
         return -EINVAL;
     }
-    if dirfd != proc::AT_FDCWD && proc::with(|p| p.fds.get(dirfd as u32).is_none()) {
+    if !proc::dirfd_is_cwd(dirfd) && proc::with(|p| p.fds.get(dirfd as u32).is_none()) {
         return -EBADF;
     }
     let path = match proc::user_path(path_ptr) {
@@ -73,7 +73,7 @@ fn vfs_resolve(
 }
 
 /// Build a 144-byte x86-64 struct stat.
-fn build_stat(inode: &crate::fs::vfs::InodeRef, nofollow: bool) -> alloc::vec::Vec<u8> {
+pub fn build_stat(inode: &crate::fs::vfs::InodeRef, nofollow: bool) -> alloc::vec::Vec<u8> {
     let c = inode.borrow();
     let mut mode = c.mode;
     let mut size = c.data.len() as i64;

@@ -14,6 +14,13 @@ use super::Args;
 /// AT_FDCWD, the "relative to cwd" dirfd.
 pub const AT_FDCWD: i64 = -100;
 
+/// True when `dirfd` names the cwd. Some callers (e.g. busybox's newfstatat
+/// wrapper) pass AT_FDCWD as a 32-bit 0xffffff9c instead of the sign-extended
+/// -100, so compare the low 32 bits rather than the full signed value.
+pub fn dirfd_is_cwd(dirfd: i64) -> bool {
+    dirfd as u32 == AT_FDCWD as u32
+}
+
 pub struct Proc {
     pub root: InodeRef,
     pub fds: FdTable,
