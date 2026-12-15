@@ -85,6 +85,9 @@ checks:
   - {id: diff_bpf, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen bpf", reference_command: "python3 scripts/checks/rk.py diff-run ref",
      command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_arch_prctl, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen arch_prctl", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
   - {id: diff_brk, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen brk", reference_command: "python3 scripts/checks/rk.py diff-run ref",
      command: "python3 scripts/checks/rk.py diff-run cand"}
@@ -123,6 +126,12 @@ checks:
      command: "python3 scripts/checks/rk.py diff-run cand"}
   - {id: diff_clock_settime, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen clock_settime", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_clone, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen clone", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_clone3, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen clone3", reference_command: "python3 scripts/checks/rk.py diff-run ref",
      command: "python3 scripts/checks/rk.py diff-run cand"}
   - {id: diff_close, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen close", reference_command: "python3 scripts/checks/rk.py diff-run ref",
@@ -181,6 +190,9 @@ checks:
   - {id: diff_eventfd2, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen eventfd2", reference_command: "python3 scripts/checks/rk.py diff-run ref",
      command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_execve, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen execve", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
   - {id: diff_execveat, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen execveat", reference_command: "python3 scripts/checks/rk.py diff-run ref",
      command: "python3 scripts/checks/rk.py diff-run cand"}
@@ -225,6 +237,12 @@ checks:
      command: "python3 scripts/checks/rk.py diff-run cand"}
   - {id: diff_fdatasync, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen fdatasync", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_exit, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen exit", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_exit_group, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen exit_group", reference_command: "python3 scripts/checks/rk.py diff-run ref",
      command: "python3 scripts/checks/rk.py diff-run cand"}
   - {id: diff_fgetxattr, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen fgetxattr", reference_command: "python3 scripts/checks/rk.py diff-run ref",
@@ -702,6 +720,9 @@ checks:
      command: "python3 scripts/checks/rk.py diff-run cand"}
   - {id: diff_quotactl_fd, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen quotactl_fd", reference_command: "python3 scripts/checks/rk.py diff-run ref",
+     command: "python3 scripts/checks/rk.py diff-run cand"}
+  - {id: diff_prctl, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
+     generator_command: "python3 scripts/checks/rk.py diff-gen prctl", reference_command: "python3 scripts/checks/rk.py diff-run ref",
      command: "python3 scripts/checks/rk.py diff-run cand"}
   - {id: diff_read, kind: differential, required: false, cases: 20, timeout_s: 1500, memory_mb: 4096, determinism: {single_thread: true},
      generator_command: "python3 scripts/checks/rk.py diff-gen read", reference_command: "python3 scripts/checks/rk.py diff-run ref",
@@ -1571,6 +1592,7 @@ parity:
     - {id: alarm, kind: syscall, what: "alarm() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_alarm], after: [ms-run-init]}
     - {id: bind, kind: syscall, what: "bind() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_bind], after: [ms-run-init]}
     - {id: bpf, kind: syscall, what: "bpf() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_bpf], after: [ms-run-init]}
+    - {id: arch_prctl, kind: syscall, what: "arch_prctl() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_arch_prctl], after: [ms-run-init]}
     - {id: brk, kind: syscall, what: "brk() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_brk], after: [ms-run-init]}
     - {id: cachestat, kind: syscall, what: "cachestat() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_cachestat], after: [ms-run-init]}
     - {id: capget, kind: syscall, what: "capget() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_capget], after: [ms-run-init]}
@@ -1584,6 +1606,8 @@ parity:
     - {id: clock_gettime, kind: syscall, what: "clock_gettime() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_clock_gettime], after: [ms-run-init]}
     - {id: clock_nanosleep, kind: syscall, what: "clock_nanosleep() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_clock_nanosleep], after: [ms-run-init]}
     - {id: clock_settime, kind: syscall, what: "clock_settime() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_clock_settime], after: [ms-run-init]}
+    - {id: clone, kind: syscall, what: "clone() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_clone], after: [ms-run-init]}
+    - {id: clone3, kind: syscall, what: "clone3() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_clone3], after: [ms-run-init]}
     - {id: close, kind: syscall, what: "close() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_close], after: [ms-run-init]}
     - {id: close_range, kind: syscall, what: "close_range() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_close_range], after: [ms-run-init]}
     - {id: connect, kind: syscall, what: "connect() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_connect], after: [ms-run-init]}
@@ -1621,6 +1645,12 @@ parity:
     - {id: fgetxattr, kind: syscall, what: "fgetxattr() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_fgetxattr], after: [ms-run-init]}
     - {id: flistxattr, kind: syscall, what: "flistxattr() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_flistxattr], after: [ms-run-init]}
     - {id: flock, kind: syscall, what: "flock() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_flock], after: [ms-run-init]}
+    - {id: execve, kind: syscall, what: "execve() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_execve], after: [ms-run-init]}
+    - {id: execveat, kind: syscall, what: "execveat() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_execveat], after: [ms-run-init]}
+    - {id: exit, kind: syscall, what: "exit() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_exit], after: [ms-run-init]}
+    - {id: exit_group, kind: syscall, what: "exit_group() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_exit_group], after: [ms-run-init]}
+    - {id: fgetxattr, kind: syscall, what: "fgetxattr() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_fgetxattr], after: [ms-run-init]}
+    - {id: flistxattr, kind: syscall, what: "flistxattr() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_flistxattr], after: [ms-run-init]}
     - {id: fork, kind: syscall, what: "fork() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_fork], after: [ms-run-init]}
     - {id: fremovexattr, kind: syscall, what: "fremovexattr() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_fremovexattr], after: [ms-run-init]}
     - {id: fsconfig, kind: syscall, what: "fsconfig() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_fsconfig], after: [ms-run-init]}
@@ -1639,6 +1669,7 @@ parity:
     - {id: get_mempolicy, kind: syscall, what: "get_mempolicy() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_get_mempolicy], after: [ms-run-init]}
     - {id: get_robust_list, kind: syscall, what: "get_robust_list() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_get_robust_list], after: [ms-run-init]}
     - {id: getcpu, kind: syscall, what: "getcpu() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getcpu], after: [ms-run-init]}
+    - {id: get_robust_list, kind: syscall, what: "get_robust_list() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_get_robust_list], after: [ms-run-init]}
     - {id: getcwd, kind: syscall, what: "getcwd() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getcwd], after: [ms-run-init]}
     - {id: getdents, kind: syscall, what: "getdents() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getdents], after: [ms-run-init]}
     - {id: getdents64, kind: syscall, what: "getdents64() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_getdents64], after: [ms-run-init]}
@@ -1777,6 +1808,7 @@ parity:
     - {id: query_module, kind: syscall, what: "query_module() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_query_module], after: [ms-run-init]}
     - {id: quotactl, kind: syscall, what: "quotactl() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_quotactl], after: [ms-run-init]}
     - {id: quotactl_fd, kind: syscall, what: "quotactl_fd() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_quotactl_fd], after: [ms-run-init]}
+    - {id: prctl, kind: syscall, what: "prctl() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_prctl], after: [ms-run-init]}
     - {id: read, kind: syscall, what: "read() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_read], after: [ms-run-init]}
     - {id: readahead, kind: syscall, what: "readahead() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_readahead], after: [ms-run-init]}
     - {id: readlink, kind: syscall, what: "readlink() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_readlink], after: [ms-run-init]}
@@ -1845,6 +1877,8 @@ parity:
     - {id: setsockopt, kind: syscall, what: "setsockopt() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_setsockopt], after: [ms-run-init]}
     - {id: settimeofday, kind: syscall, what: "settimeofday() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_settimeofday], after: [ms-run-init]}
     - {id: setuid, kind: syscall, what: "setuid() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_setuid], after: [ms-run-init]}
+    - {id: set_robust_list, kind: syscall, what: "set_robust_list() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_set_robust_list], after: [ms-run-init]}
+    - {id: set_tid_address, kind: syscall, what: "set_tid_address() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_set_tid_address], after: [ms-run-init]}
     - {id: setxattr, kind: syscall, what: "setxattr() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_setxattr], after: [ms-run-init]}
     - {id: shmat, kind: syscall, what: "shmat() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_shmat], after: [ms-run-init]}
     - {id: shmctl, kind: syscall, what: "shmctl() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_shmctl], after: [ms-run-init]}
@@ -1903,6 +1937,7 @@ parity:
     - {id: vhangup, kind: syscall, what: "vhangup() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_vhangup], after: [ms-run-init]}
     - {id: vmsplice, kind: syscall, what: "vmsplice() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_vmsplice], after: [ms-run-init]}
     - {id: vserver, kind: syscall, what: "vserver() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_vserver], after: [ms-run-init]}
+    - {id: vfork, kind: syscall, what: "vfork() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_vfork], after: [ms-run-init]}
     - {id: wait4, kind: syscall, what: "wait4() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_wait4], after: [ms-run-init]}
     - {id: waitid, kind: syscall, what: "waitid() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_waitid], after: [ms-run-init]}
     - {id: write, kind: syscall, what: "write() returns what Linux 6.12 returns, for arguments ref/sysfuzz/gen picks from the board's seed", checks: [diff_write], after: [ms-run-init]}
