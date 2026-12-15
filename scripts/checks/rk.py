@@ -427,13 +427,24 @@ def shell_script(seed):
 
 
 def inet_program(seed):
-    """A seeded C program using real glibc sockets: a TCP client/server echo over
-    127.0.0.1 and a UDP sendto/recvfrom round trip. Prints only stable values
-    (labels, fixed ports, payloads, counts) — no addresses of heap, no times."""
+    """A seeded C program using real glibc sockets over 127.0.0.1: a TCP echo,
+    a bulk cross-process transfer with chunked partial reads and an FNV-1a
+    checksum, error paths (ECONNREFUSED/EADDRINUSE/EPIPE), poll readiness before
+    accept and after the peer closes, and UDP datagram-boundary preservation.
+    Prints only stable values (labels, fixed ports, counts, checksums) — no
+    heap addresses, no times, no pids."""
     import random
     r = random.Random(seed)
     port = 21000 + seed % 1000
-    uport = port + 1
+    uport = port + 1          # UDP receiver
+    usend = port + 2          # UDP sender (fixed port so recvfrom can print it)
+    eport = port + 3          # ECONNREFUSED target (nothing bound)
+    pport = port + 5          # EPIPE / poll-after-close pair
+    bport = port + 6          # bulk transfer listener
+    bulk = r.randint(100_000, 2_000_000)
+    chunk = r.choice([3, 17, 131, 997, 1313, 4093])
+    nudp = r.randint(3, 8)
+    udpsizes = [r.randint(1, 300) for _ in range(nudp)]
     payload = " ".join(r.choice(["alpha", "beta", "gamma", "delta", "echo"]) for _ in range(r.randint(3, 8)))
     n = r.randint(2, 5)
     return f'''
@@ -441,7 +452,11 @@ def inet_program(seed):
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+#include <signal.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -463,10 +478,25 @@ static struct sockaddr_in addr(int p) {{
   a.sin_addr.s_addr = inet_addr("127.0.0.1");
   return a;
 }}
+static const char *eno(int e) {{
+  switch (e) {{
+    case ECONNREFUSED: return "ECONNREFUSED";
+    case EADDRINUSE: return "EADDRINUSE";
+    case EPIPE: return "EPIPE";
+    default: return "OTHER";
+  }}
+}}
+static unsigned long long fnv_upd(unsigned long long h, const unsigned char *p, size_t n) {{
+  for (size_t i = 0; i < n; i++) {{ h ^= p[i]; h *= 1099511628211ULL; }}
+  return h;
+}}
 int main(void) {{
   char buf[512];
   lo_up();
-  struct sockaddr_in a = addr({port}), u = addr({uport});
+  signal(SIGPIPE, SIG_IGN);
+  struct sockaddr_in a = addr({port}), u = addr({uport}), us = addr({usend});
+
+  /* --- TCP echo (small messages, both directions) --- */
   int ls = socket(AF_INET, SOCK_STREAM, 0);
   if (ls < 0) die("socket");
   if (bind(ls, (struct sockaddr *)&a, sizeof a) < 0) die("bind");
@@ -497,15 +527,119 @@ int main(void) {{
   printf("E peer %s %d\\n", inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
   shutdown(cs, SHUT_RDWR); close(cs); close(as); close(ls);
   printf("F tcp closed\\n");
-  int us = socket(AF_INET, SOCK_DGRAM, 0);
-  if (us < 0) die("udp-socket");
-  if (bind(us, (struct sockaddr *)&u, sizeof u) < 0) die("udp-bind");
-  if (sendto(us, "{payload}", {len(payload)}, 0, (struct sockaddr *)&u, sizeof u) < 0) die("sendto");
-  int k = recvfrom(us, buf, sizeof buf, 0, 0, 0);
-  if (k < 0) die("recvfrom");
+
+  /* --- Bulk transfer across processes: child writes, parent reads in chunks --- */
+  size_t bsz = {bulk};
+  unsigned char *bulkbuf = malloc(bsz);
+  if (!bulkbuf) die("malloc");
+  unsigned long lcg = 12345ul + {seed};
+  for (size_t i = 0; i < bsz; i++) {{ lcg = lcg * 1664525ul + 1013904223ul; bulkbuf[i] = (unsigned char)(lcg >> 24); }}
+  int bl = socket(AF_INET, SOCK_STREAM, 0);
+  if (bl < 0) die("bulk-listen");
+  struct sockaddr_in ba = addr({bport});
+  if (bind(bl, (struct sockaddr *)&ba, sizeof ba) < 0) die("bulk-bind");
+  if (listen(bl, 1) < 0) die("bulk-listen2");
+  int bc = socket(AF_INET, SOCK_STREAM, 0);
+  if (connect(bc, (struct sockaddr *)&ba, sizeof ba) < 0) die("bulk-connect");
+  struct pollfd pf = {{ .fd = bl, .events = POLLIN }};
+  int pr = poll(&pf, 1, 5000);
+  if (pr <= 0) die("poll-listen");
+  printf("P1 listen revents %d\\n", pf.revents);
+  int bs = accept(bl, 0, 0);
+  if (bs < 0) die("bulk-accept");
+  pid_t bp = fork();
+  if (bp == 0) {{
+    size_t off = 0;
+    while (off < bsz) {{
+      ssize_t w = write(bc, bulkbuf + off, bsz - off);
+      if (w <= 0) {{ if (w < 0 && errno == EINTR) continue; die("bulk-write"); }}
+      off += (size_t)w;
+    }}
+    close(bc);
+    _exit(0);
+  }}
+  close(bc);
+  unsigned char *chunkbuf = malloc({chunk});
+  if (!chunkbuf) die("malloc2");
+  size_t total = 0; unsigned long long h = 1469598103934665603ULL;
+  printf("BULKSIZE %zu chunk %d\\n", bsz, {chunk});
+  while (total < bsz) {{
+    size_t want = bsz - total; if (want > {chunk}) want = {chunk};
+    ssize_t k = read(bs, chunkbuf, want);
+    if (k == 0) break;
+    if (k < 0) {{ if (errno == EINTR) continue; die("bulk-read"); }}
+    total += (size_t)k;
+    h = fnv_upd(h, chunkbuf, (size_t)k);
+  }}
+  printf("BULK total %zu fnv %016llx\\n", total, h);
+  int bst = 0;
+  if (bp > 0) waitpid(bp, &bst, 0);
+  printf("BULKCHILD status %d\\n", bst);
+  close(bs); close(bl); free(bulkbuf); free(chunkbuf);
+
+  /* --- Errors --- */
+  int ec = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in ea = addr({eport});
+  if (connect(ec, (struct sockaddr *)&ea, sizeof ea) < 0)
+    printf("X refused %s\\n", eno(errno));
+  else printf("X refused none\\n");
+  close(ec);
+  int d1 = socket(AF_INET, SOCK_STREAM, 0);
+  if (bind(d1, (struct sockaddr *)&a, sizeof a) < 0) die("inuse-bind1");
+  int d2 = socket(AF_INET, SOCK_STREAM, 0);
+  if (bind(d2, (struct sockaddr *)&a, sizeof a) < 0)
+    printf("X inuse %s\\n", eno(errno));
+  else printf("X inuse none\\n");
+  close(d1); close(d2);
+  int pl = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in pa = addr({pport});
+  if (bind(pl, (struct sockaddr *)&pa, sizeof pa) < 0) die("pipe-bind");
+  if (listen(pl, 1) < 0) die("pipe-listen");
+  int pc = socket(AF_INET, SOCK_STREAM, 0);
+  if (connect(pc, (struct sockaddr *)&pa, sizeof pa) < 0) die("pipe-connect");
+  int ps = accept(pl, 0, 0);
+  if (ps < 0) die("pipe-accept");
+  close(ps);
+  char t8;
+  while (read(pc, &t8, 1) > 0) {{}}
+  ssize_t w1 = write(pc, "x", 1);
+  struct pollfd p3 = {{ .fd = pc, .events = POLLIN | POLLERR }};
+  poll(&p3, 1, 1000);
+  ssize_t w2 = write(pc, "y", 1);
+  printf("X epipe %s\\n", w2 < 0 ? eno(errno) : (w1 < 0 ? eno(errno) : "none"));
+  struct pollfd pf2 = {{ .fd = pc, .events = POLLIN }};
+  pr = poll(&pf2, 1, 5000);
+  printf("P2 closed revents %d\\n", pr > 0 ? pf2.revents : -1);
+  close(pc); close(pl);
+
+  /* --- UDP: message boundaries + sender port via recvfrom --- */
+  int ur = socket(AF_INET, SOCK_DGRAM, 0);
+  if (ur < 0) die("udp-recv");
+  if (bind(ur, (struct sockaddr *)&u, sizeof u) < 0) die("udp-bind");
+  int usd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (usd < 0) die("udp-send");
+  if (bind(usd, (struct sockaddr *)&us, sizeof us) < 0) die("udp-send-bind");
+  for (int i = 0; i < {nudp}; i++) {{
+    char dg[300];
+    int m = snprintf(dg, sizeof dg, "d%02d:{payload}", i);
+    if (m > {max(udpsizes)}) m = {max(udpsizes)};
+    if (sendto(usd, dg, m, 0, (struct sockaddr *)&u, sizeof u) < 0) die("udp-sendto");
+  }}
+  for (int i = 0; i < {nudp}; i++) {{
+    ssize_t k = recv(ur, buf, sizeof buf, 0);
+    if (k < 0) die("udp-recvfrom");
+    buf[k] = 0;
+    printf("U %d %s\\n", (int)k, buf);
+  }}
+  char dg2[64];
+  int m2 = snprintf(dg2, sizeof dg2, "src:{payload}");
+  if (sendto(usd, dg2, m2, 0, (struct sockaddr *)&u, sizeof u) < 0) die("udp-sendto2");
+  struct sockaddr_in from; socklen_t fl = sizeof from;
+  ssize_t k = recvfrom(ur, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+  if (k < 0) die("udp-recvfrom3");
   buf[k] = 0;
-  printf("G udp %s %d\\n", buf, k);
-  close(us);
+  printf("S sender %s %d\\n", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
+  close(usd); close(ur);
   printf("H done\\n");
   return 0;
 }}
