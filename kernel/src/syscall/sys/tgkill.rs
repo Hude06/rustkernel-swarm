@@ -1,11 +1,12 @@
-//! tgkill(2), x86-64 syscall 234. Linux: https://man7.org/linux/man-pages/man2/tgkill.2.html
+//! tgkill(2), x86-64 syscall 234. Linux: https://man7.org/linux/man-pages/man2/kill.2.html
 //!
-//! Sends a signal to the thread `tid` in the thread group `tgid`: the signal
-//! goes into the group's shared pending set (delivery to a handler happens on
-//! the way back to user mode; a thread blocked in sigwaitinfo/rt_sigtimedwait
+//! Sends a signal to thread `tid` in the thread group `tgid`: the signal goes
+//! into the group's shared pending set (delivery to a handler happens on the
+//! way back to user mode; a thread blocked in sigwaitinfo/rt_sigtimedwait
 //! consumes it there). An unknown tgid/tid pair is ESRCH; an invalid signal
 //! number is EINVAL.
 
+use crate::signal::deliver::{self, SI_TKILL};
 use crate::syscall::errno::{ESRCH, EINVAL};
 use crate::syscall::Args;
 
@@ -17,10 +18,17 @@ pub fn call(args: &Args) -> isize {
         return -EINVAL;
     }
     // The target must be a live task of the group.
-    let found = crate::task::task_exists(tid as u32, tgid as u32);
-    if !found {
+    if !crate::task::task_exists(tid as u32, tgid as u32) {
         return -ESRCH;
     }
-    crate::proc::with(|p| p.sig.pending |= 1u64 << (sig - 1));
-    0
+    // Queue to the group (its tasks share the pending set via the shared Proc).
+    match deliver::send(tgid as u32, sig as usize, SI_TKILL, None) {
+        Ok(()) => {
+            if sig == 18 {
+                crate::task::wake_stopped(tgid as u32);
+            }
+            0
+        }
+        Err(e) => -e,
+    }
 }
