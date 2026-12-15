@@ -4,7 +4,9 @@
 //! command bitmask, the global/expedited barriers, and the private barriers that
 //! only succeed once their REGISTER_* command has been called. GET_REGISTRATIONS
 //! returns the OR of the register-command bits seen so far. Every command takes
-//! flags == 0; any other flags are EINVAL.
+//! flags == 0 except MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ (128), which also
+//! accepts flags == 1; flags >= 2 are EINVAL for every command, checked before
+//! the registration state.
 
 use crate::syscall::errno::{EINVAL, EPERM};
 use crate::syscall::Args;
@@ -32,7 +34,11 @@ static mut REGS: u32 = 0;
 pub fn call(args: &Args) -> isize {
     let cmd = args.a0 as u32;
     let flags = args.a1 as u32;
-    if flags != 0 {
+    if cmd == PRIVATE_EXP_RSEQ {
+        if flags > 1 {
+            return -EINVAL;
+        }
+    } else if flags != 0 {
         return -EINVAL;
     }
     unsafe {
