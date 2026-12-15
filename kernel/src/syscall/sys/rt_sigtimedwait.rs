@@ -29,7 +29,12 @@ pub fn call(args: &Args) -> isize {
     loop {
         // Take the lowest signal that is pending and not blocked.
         let take = crate::proc::with(|p| {
-            let cand = p.sig.pending & !p.sig.mask & uset;
+            // Dequeue any pending signal in `uset`, regardless of the block
+            // mask: that is what sigwaitinfo/rt_sigtimedwait are for (the signal
+            // is blocked so it is not delivered to a handler, and this call
+            // consumes it synchronously). Filtering by `!mask` here would leave
+            // a blocked-but-pending signal unconsumed forever.
+            let cand = p.sig.pending & uset;
             if cand == 0 {
                 0u64
             } else {

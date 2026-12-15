@@ -193,6 +193,18 @@ pub fn all_pids() -> Vec<u32> {
     unsafe { tasks().iter().filter(|t| !matches!(t.state, State::Gone)).map(|t| t.pid).collect() }
 }
 
+/// DEBUG helpers.
+fn hx32(v: u32) {
+    for shift in (0..32).step_by(4).rev() {
+        crate::serial::write_byte(b"0123456789abcdef"[((v >> shift) & 0xf) as usize]);
+    }
+}
+fn hx64(v: u64) {
+    for shift in (0..64).step_by(4).rev() {
+        crate::serial::write_byte(b"0123456789abcdef"[((v >> shift) & 0xf) as usize]);
+    }
+}
+
 fn new_kstack() -> Box<[u128; KSTACK_WORDS]> {
     // Built on the heap directly: a 32 KiB array would not fit the boot stack.
     let v: Vec<u128> = alloc::vec![0u128; KSTACK_WORDS];
@@ -428,6 +440,16 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         rseq: (0, 0, 0),
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
+    // DEBUG
+    crate::serial::write_bytes(b"FORK tid=");
+    hx32(pid);
+    crate::serial::write_bytes(b" tgid=");
+    hx32(tgid);
+    crate::serial::write_bytes(b" ctid=");
+    hx64(ctid as u64);
+    crate::serial::write_bytes(b" flags=");
+    hx64(flags);
+    crate::serial::write_byte(b'\n');
     tasks().push(t);
     if flags & CLONE_VFORK != 0 {
         // The parent sleeps until the child execs or exits; running the child
@@ -443,6 +465,14 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
 /// the signal number for a fatal signal). Never returns.
 pub fn exit_current(status: i32) -> ! {
     let me = current();
+    // DEBUG
+    crate::serial::write_bytes(b"EXIT tid=");
+    hx32(me.tid);
+    crate::serial::write_bytes(b" pid=");
+    hx32(me.pid);
+    crate::serial::write_bytes(b" cct=");
+    hx64(me.clear_child_tid as u64);
+    crate::serial::write_byte(b'\n');
     if me.pid == 1 {
         // Linux panics when init exits; the checks have stopped reading by now.
         crate::halt();
