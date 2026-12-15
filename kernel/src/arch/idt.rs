@@ -10,7 +10,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS};
+use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, USER_CS, USER_DS};
 
 pub const BREAKPOINT: u64 = 3;
 pub const DOUBLE_FAULT: u64 = 8;
@@ -230,6 +230,14 @@ extern "C" fn exception(f: &mut Frame) {
     }
     // Demand paging: a fault inside a VMA fills the page and retries.
     if f.vector == 14 && crate::mm::vma::handle_page_fault(cr2() as usize, f.error) {
+        // The CPU pushes the ring-3 interrupt frame with CS/SS = 0x33/0x2b --
+        // the two TSS GDT slots -- on the first fault after a fresh entry into
+        // user mode, and `iretq` to a zero descriptor #GPs. Normalize the frame
+        // to the real user segments so the retry returns cleanly.
+        if f.cs & 3 == 3 {
+            f.cs = USER_CS as u64;
+            f.ss = USER_DS as u64;
+        }
         return;
     }
     // A fault in user mode kills the task with the matching signal, as Linux
@@ -251,7 +259,7 @@ extern "C" fn exception(f: &mut Frame) {
         if i > 0 {
             crate::serial::write_byte(b' ');
         }
-        for shift in (0..64).rev().step_by(4) {
+        for shift in (0..64).step_by(4).rev() {
             crate::serial::write_byte(b"0123456789abcdef"[((*v >> shift) & 0xf) as usize]);
         }
     }
