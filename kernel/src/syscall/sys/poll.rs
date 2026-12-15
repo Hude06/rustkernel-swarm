@@ -50,7 +50,7 @@ pub fn events_of(of: &crate::fs::vfs::OpenFile, events: i16) -> i16 {
         // peer closed, Linux reports POLLIN|POLLERR|POLLHUP; otherwise always
         // writable.
         let s = sk.borrow();
-        if !s.rx.is_empty() || !s.dgrams.is_empty() {
+        if !s.rx.is_empty() || !s.dgrams.is_empty() || (s.listening && !s.backlog.is_empty()) {
             rev |= POLLIN | POLLRDNORM;
         }
         if s.peer_closed {
