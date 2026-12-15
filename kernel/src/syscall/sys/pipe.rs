@@ -1,8 +1,9 @@
 //! pipe(2), x86-64 syscall 22. Linux: https://man7.org/linux/man-pages/man2/pipe.2.html
-//! Stub: returns -ENOSYS. Its parity item is `pipe` (ref/sysfuzz/gen/pipe.c, if listed).
+//!
+//! `pipe(fds)` is `pipe2(fds, 0)`, as in Linux (fs/pipe.c).
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    super::pipe2::call(&Args { a1: 0, ..*args })
 }
