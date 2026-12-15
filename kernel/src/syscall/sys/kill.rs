@@ -1,30 +1,28 @@
 //! kill(2), x86-64 syscall 62. Linux: https://man7.org/linux/man-pages/man2/kill.2.html
 //!
-//! Sends a signal to a process or process group. This kernel runs a single
-//! process (pid 1) and delivers no signals, so a signal to self (or to our
-//! process group) succeeds with 0 and has no effect; any other target pid does
-//! not exist and yields ESRCH. An invalid signal number is EINVAL.
+//! Sends a signal to a process or process group: pid > 0 is that process,
+//! pid == 0 the caller's process group, pid < 0 the group -pid. Signal 0 (or
+//! above 64) is EINVAL; a target that does not exist is ESRCH. SIGCONT also
+//! wakes stopped tasks.
 
+use crate::signal::deliver::{self, SI_USER};
 use crate::syscall::errno::{ESRCH, EINVAL};
 use crate::syscall::Args;
 
 pub fn call(args: &Args) -> isize {
-    let pid = args.a0 as i64;
-    let sig = args.a1 as u64;
-    if sig > 64 {
+    let (pid, sig) = (args.a0 as i64, args.a1 as u64);
+    if sig == 0 || sig > 64 {
         return -EINVAL;
     }
-    // pid > 0: a specific process. Only pid 1 (us) exists.
-    // pid == 0 or pid == -1: our process group / all, which contains us.
-    // pid < -1: process group id; only our own group exists.
-    if pid == 1 || pid == 0 || pid == -1 || pid < -1 {
-        if sig > 0 && sig <= 64 {
-            // Queue it: delivery happens where the kernel acts on pending
-            // signals (rt_sigsuspend and friends).
-            crate::proc::with(|p| p.sig.pending |= crate::signal::bit(sig as usize));
-        }
-        0
-    } else {
-        -ESRCH
+    let targets = crate::task::signal_group(pid);
+    if targets.is_empty() {
+        return -ESRCH;
     }
+    for t in targets {
+        deliver::send(t, sig as usize, SI_USER, None).ok();
+        if sig == 18 {
+            crate::task::wake_stopped(t);
+        }
+    }
+    0
 }

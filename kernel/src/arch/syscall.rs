@@ -77,6 +77,13 @@ pub struct UserFrame {
     pub rsp: u64,
 }
 
+impl UserFrame {
+    /// The twelve general registers in SigFrame order.
+    pub fn gprs(&self) -> [u64; 12] {
+        [self.r15, self.r14, self.r13, self.r12, self.rbx, self.rbp, self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+    }
+}
+
 pub const USER_FRAME_SIZE: usize = core::mem::size_of::<UserFrame>();
 const _: () = assert!(USER_FRAME_SIZE == 16 * 8);
 
@@ -118,6 +125,7 @@ syscall_entry:
     mov [rip + {frame}], rsp /* frame base for rt_sigreturn */
     call {dispatch}
     mov [rsp + 112], rax   /* return value over the saved nr */
+    call {sig_deliver}     /* run a ready signal handler before sysret */
     .global syscall_exit
 syscall_exit:
     /* Also where a new task (fork child, /init) starts: RSP at its UserFrame. */
@@ -166,6 +174,7 @@ context_switch:
     ret
     "#,
     dispatch = sym crate::syscall::table::dispatch,
+    sig_deliver = sym crate::signal::deliver::deliver_exit_c,
     user_rsp = sym SYSCALL_USER_RSP,
     frame = sym SYSCALL_FRAME,
     kstack_top = sym SYSCALL_KSTACK_TOP,

@@ -898,6 +898,11 @@ impl ReadFile for OpenFile {
                         return Err(EAGAIN);
                     }
                 }
+                // A ready signal ends the wait (EINTR; SA_RESTART is handled
+                // by the read syscall).
+                if crate::signal::deliver::sig_ready() {
+                    return Err(EINTR);
+                }
                 // Empty with writers left: let them run.
                 crate::task::yield_now();
             }
@@ -965,6 +970,9 @@ impl WriteFile for OpenFile {
                 {
                     let mut pr = p.borrow_mut();
                     if pr.readers() == 0 {
+                        // SIGPIPE to the writer (default: terminate); the
+                        // delivery happens on the way back to user mode.
+                        crate::signal::deliver::send(crate::task::current_pid(), 13, crate::signal::deliver::SI_KERNEL, None).ok();
                         return if done > 0 { Ok(done) } else { Err(EPIPE) };
                     }
                     let room = PIPE_CAPACITY.saturating_sub(pr.buf.len());
@@ -977,6 +985,11 @@ impl WriteFile for OpenFile {
                     if self.flags & O_NONBLOCK != 0 {
                         return if done > 0 { Ok(done) } else { Err(EAGAIN) };
                     }
+                }
+                // A ready signal ends the wait (EINTR; SA_RESTART is handled
+                // by the write syscall).
+                if crate::signal::deliver::sig_ready() {
+                    return Err(EINTR);
                 }
                 // Full with readers left: let them drain it.
                 crate::task::yield_now();

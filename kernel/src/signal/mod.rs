@@ -7,6 +7,8 @@
 /// Number of signals (1..=64).
 pub const NSIG: usize = 64;
 
+pub mod deliver;
+
 pub const SIGKILL: usize = 9;
 pub const SIGSTOP: usize = 19;
 
@@ -65,12 +67,17 @@ pub struct SigState {
     pub mask: u64,
     /// Pending, not yet delivered signals.
     pub pending: u64,
+    /// si_code per signal (what the last send recorded).
+    pub codes: [i32; NSIG],
+    /// Last SIGCHLD: the exiting child's pid and wait status.
+    pub chld_pid: u32,
+    pub chld_status: i32,
     pub altstack: AltStack,
 }
 
 impl SigState {
     pub fn new() -> Self {
-        SigState { actions: [SigAction::default(); NSIG], mask: 0, pending: 0, altstack: AltStack::disabled() }
+        SigState { actions: [SigAction::default(); NSIG], mask: 0, pending: 0, codes: [0; NSIG], chld_pid: 0, chld_status: 0, altstack: AltStack::disabled() }
     }
 
     /// What `execve` does: caught signals go back to SIG_DFL (ignored ones stay ignored, and
