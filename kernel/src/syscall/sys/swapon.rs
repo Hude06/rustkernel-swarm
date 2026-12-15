@@ -1,26 +1,18 @@
-//! swapon(2), x86-64 syscall 162? — x86-64 number per table.rs. Linux:
-//! https://man7.org/linux/man-pages/man2/swapon.2.html
+//! swapon(2), x86-64 syscall 167. Linux: https://man7.org/linux/man-pages/man2/swapon.2.html
 //!
-//! There is no swap area; a path that does not exist is ENOENT and a bad
-//! pointer is EFAULT.
+//! No swap device: a missing path is -ENOENT; a NULL pointer is -EFAULT.
 
-use crate::fs::vfs;
-use crate::syscall::at;
-use crate::syscall::{proc, Args};
+use crate::syscall::errno::*;
+use crate::syscall::Args;
+use crate::uaccess;
 
 pub fn call(args: &Args) -> isize {
-    let path = match at::user_path(args.a0) {
-        Ok(p) => p,
-        Err(e) => return -e,
-    };
-    proc::with(|p| {
-        let full = match at::abs_path(p, proc::AT_FDCWD, &path) {
-            Ok(f) => f,
-            Err(e) => return -e,
-        };
-        match vfs::resolve_e(&p.root, &full) {
-            Ok(_) => 0,
-            Err(e) => -e,
-        }
-    })
+    if args.a0 == 0 {
+        return -EFAULT;
+    }
+    let mut buf = [0u8; 256];
+    if uaccess::copy_from_user(buf.as_mut_ptr(), args.a0, buf.len()) != 0 {
+        return -EFAULT;
+    }
+    -ENOENT
 }

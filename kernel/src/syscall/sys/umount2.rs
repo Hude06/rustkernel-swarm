@@ -1,19 +1,22 @@
-//! umount2(2), x86-64 syscall 166. Linux: https://man7.org/linux/man-pages/man2/umount.2.html
+//! umount2(2), x86-64 syscall 166. Linux: https://man7.org/linux/man-pages/man2/umount2.2.html
 //!
-//! Reference behaviour (probed): an unrecognised flag is EINVAL; otherwise the
-//! target is not mounted, giving ENOENT. Valid flags are MNT_DETACH(2),
-//! MNT_EXPIRE(4) and MNT_FORCE(32).
+//! No mount table: a missing target is -ENOENT; an invalid flag is -EINVAL.
 
-use crate::syscall::{errno::*, Args};
-
-const MNT_DETACH: u32 = 2;
-const MNT_EXPIRE: u32 = 4;
-const MNT_FORCE: u32 = 32;
+use crate::syscall::errno::*;
+use crate::syscall::Args;
+use crate::uaccess;
 
 pub fn call(args: &Args) -> isize {
     let flags = args.a1 as u32;
-    if flags & !(MNT_DETACH | MNT_EXPIRE | MNT_FORCE) != 0 {
+    if flags & !(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20) != 0 {
         return -EINVAL;
+    }
+    if args.a0 == 0 {
+        return -EFAULT;
+    }
+    let mut buf = [0u8; 256];
+    if uaccess::copy_from_user(buf.as_mut_ptr(), args.a0, buf.len()) != 0 {
+        return -EFAULT;
     }
     -ENOENT
 }
