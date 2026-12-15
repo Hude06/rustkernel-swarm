@@ -3,21 +3,17 @@
 //! Creates a FIFO, character, block, socket or regular node. An existing
 //! entry (or a directory) is EEXIST; a directory mode is EPERM; a mode
 //! without type bits creates a regular file, as the reference does.
+//! mknod(2) (syscall 133) shares `mknod_at` with AT_FDCWD.
 
 use crate::fs::vfs::{self, CharDev, InodeKind, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG, S_IFSOCK};
 use crate::syscall::{at, errno::*, proc, Args};
 
-pub fn call(args: &Args) -> isize {
-    let dirfd = args.a0 as i32 as i64;
-    let mode = args.a2 as u32;
-    let dev = args.a3 as u32;
-    let path = match at::user_path(args.a1) {
-        Ok(s) => s,
-        Err(e) => return -e,
-    };
-    let maj = (dev >> 8) & 0xfff;
-    let min = dev & 0xff;
-    proc::with(|p| -> Result<isize, isize> {
+/// The shared body of mknodat(2) and mknod(2).
+pub fn mknod_at(dirfd: i64, path_ptr: usize, mode: u32, dev: u64) -> Result<(), isize> {
+    let path = at::user_path(path_ptr)?;
+    let maj = ((dev >> 8) & 0xfff) as u32;
+    let min = (dev & 0xff) as u32;
+    proc::with(|p| -> Result<(), isize> {
         let full = at::abs_path(p, dirfd, &path)?;
         let (parent, name) = vfs::lookup_parent(&p.root, &full)?;
         if name.is_empty() || name == "." || name == ".." || parent.borrow().children.contains_key(&name) {
@@ -40,7 +36,16 @@ pub fn call(args: &Args) -> isize {
         let m = if typebits == 0 { S_IFREG | perms } else { typebits | perms };
         let i = vfs::inode(kind, m);
         parent.borrow_mut().children.insert(name, i);
-        Ok(0)
+        Ok(())
     })
-    .unwrap_or_else(|e: isize| -e)
+}
+
+pub fn call(args: &Args) -> isize {
+    let dirfd = args.a0 as i32 as i64;
+    let mode = args.a2 as u32;
+    let dev = args.a3 as u64;
+    match mknod_at(dirfd, args.a1, mode, dev) {
+        Ok(()) => 0,
+        Err(e) => -e,
+    }
 }

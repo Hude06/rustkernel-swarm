@@ -79,12 +79,6 @@ pub enum InodeKind {
     Sock,
     /// A symbolic link; `data` holds the target.
     Link,
-    /// A FIFO (named pipe) node.
-    Fifo,
-    /// A block-device node with its (major, minor).
-    Blk(u32, u32),
-    /// A socket node.
-    Sock,
 }
 
 /// One inode: its type, mode, owners, contents and (for directories) children.
