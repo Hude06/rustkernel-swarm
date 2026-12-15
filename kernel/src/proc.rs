@@ -63,6 +63,9 @@ pub struct Proc {
     pub groups: Vec<u32>,
     /// personality(2) domain; LINUX (0) as pid 1 starts.
     pub personality: u32,
+    /// set_mempolicy(2)/get_mempolicy(2) state: mode and nodemask.
+    pub mempolicy_mode: u32,
+    pub mempolicy_mask: u64,
 }
 
 /// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
@@ -161,6 +164,8 @@ impl Proc {
             cred: Cred::default(),
             groups: Vec::new(),
             personality: 0,
+            mempolicy_mode: 2,
+            mempolicy_mask: 1,
         }
     }
 
