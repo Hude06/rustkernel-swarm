@@ -1,8 +1,32 @@
 //! renameat2(2), x86-64 syscall 316. Linux: https://man7.org/linux/man-pages/man2/renameat2.2.html
-//! Stub: returns -ENOSYS. Its parity item is `renameat2` (ref/sysfuzz/gen/renameat2.c, if listed).
+//!
+//! renameat plus flags (REPLACE_NOREPLACE / EXCHANGE / WHITEOUT). A non-AT_FDCWD
+//! dirfd must be a valid fd (EBADF otherwise); unknown flags are EINVAL.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::fs::vfs;
+use crate::syscall::errno::EBADF;
+use crate::syscall::{proc, Args};
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    for dirfd in [args.a0 as i64, args.a2 as i64] {
+        if dirfd != proc::AT_FDCWD {
+            if proc::with(|p| p.fds.get(dirfd as u32).is_none()) {
+                return -EBADF;
+            }
+        }
+    }
+    let old = match proc::user_path(args.a1) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let new = match proc::user_path(args.a3) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let flags = args.a4;
+    proc::with(|p| {
+        vfs::rename2(&p.root, &old, &new, flags as u64)
+            .map(|_| 0)
+            .unwrap_or_else(|e| -e)
+    })
 }
