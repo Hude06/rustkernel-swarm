@@ -243,6 +243,20 @@ extern "C" fn exception(f: &mut Frame) {
     // A fault in user mode kills the task with the matching signal, as Linux
     // does when no handler is installed (SIGSEGV, SIGILL, SIGFPE, SIGBUS).
     if f.cs & 3 == 3 {
+        crate::serial::write_bytes(b"UFAULT vec=");
+        crate::serial::write_byte(0x30 + ((f.vector >> 4) % 10) as u8);
+        crate::serial::write_byte(0x30 + (f.vector % 10) as u8);
+        crate::serial::write_bytes(b" cr2=");
+        let c = cr2() as usize;
+        for shift in (0..64).step_by(4).rev() {
+            crate::serial::write_byte(b"0123456789abcdef"[((c >> shift) & 0xf) as usize]);
+        }
+        crate::serial::write_bytes(b" rip=");
+        let r = f.rip;
+        for shift in (0..64).step_by(4).rev() {
+            crate::serial::write_byte(b"0123456789abcdef"[((r >> shift) & 0xf) as usize]);
+        }
+        crate::serial::write_bytes(b"\n");
         let sig = match f.vector {
             0 | 16 | 19 => 8, // SIGFPE
             6 => 4,           // SIGILL

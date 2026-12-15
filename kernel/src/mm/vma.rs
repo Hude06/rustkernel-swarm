@@ -395,16 +395,37 @@ const EC_USER: u64 = 1 << 2;
 /// Rules, as Linux applies them: the address must lie in a VMA; a not-present
 /// fault on an anonymous VMA fills a zeroed frame; a write fault needs WRITE
 /// permission; a user-mode fault needs the USER bit.
+fn hexn(v: u64, digits: u32) {
+    for shift in (0..digits * 4).step_by(4).rev() {
+        crate::serial::write_byte(b"0123456789abcdef"[((v >> shift) & 0xf) as usize]);
+    }
+}
+
 pub fn handle_page_fault(addr: usize, error_code: u64) -> bool {
     // SAFETY: single-threaded; CURRENT is only set before faults are taken.
     let space = unsafe { CURRENT.map(|p| &mut *p) };
     let Some(space) = space else { return false };
     let page = addr & !(FRAME_SIZE - 1);
-    let Some(vma) = space.find(page).copied() else { return false };
+    let Some(vma) = space.find(page).copied() else {
+        crate::serial::write_bytes(b"PF no-vma\n");
+        return false;
+    };
+    crate::serial::write_bytes(b"PF vma-found\n");
     if error_code & EC_PRESENT != 0 && error_code & EC_WRITE != 0 && vma.prot & PROT_WRITE == 0 {
+        crate::serial::write_bytes(b"PF ro-write\n");
+        crate::serial::write_bytes(b"PF vma s=");
+        hexn(vma.start as u64, 48);
+        crate::serial::write_byte(b' ');
+        hexn(vma.end as u64, 48);
+        crate::serial::write_bytes(b" p=");
+        hexn(vma.prot, 12);
+        crate::serial::write_bytes(b" ec=");
+        hexn(error_code, 4);
+        crate::serial::write_bytes(b"\n");
         return false; // write to a read-only mapping
     }
     if error_code & EC_USER != 0 && !vma.page_flags().contains(PageFlags::USER) {
+        crate::serial::write_bytes(b"PF not-user\n");
         return false;
     }
     match vma.backing {
@@ -412,7 +433,7 @@ pub fn handle_page_fault(addr: usize, error_code: u64) -> bool {
             if error_code & EC_PRESENT != 0 {
                 return true; // page present; permissions already checked above
             }
-            let Some(frame) = alloc_frame() else { return false };
+            let Some(frame) = alloc_frame() else { crate::serial::write_bytes(b"PF noframe\n"); return false };
             unsafe {
                 for i in (0..FRAME_SIZE).step_by(8) {
                     core::ptr::write_volatile(crate::mm::phys_to_virt(frame.addr() + i) as *mut u64, 0);
@@ -421,9 +442,10 @@ pub fn handle_page_fault(addr: usize, error_code: u64) -> bool {
             let r = space
                 .space_mut()
                 .map_page(page, frame, vma.page_flags());
+            if r.is_err() { crate::serial::write_bytes(b"PF map-err\n"); }
             r.is_ok()
         }
-        VmaBacking::File { .. } => false, // file-backed pages come with the VFS
+        VmaBacking::File { .. } => { crate::serial::write_bytes(b"PF file\n"); false }
     }
 }
 
