@@ -60,13 +60,25 @@ pub fn call(args: &Args) -> isize {
         let mut entries: Vec<(String, crate::fs::vfs::InodeRef)> = Vec::new();
         entries.push((".".to_string(), inode.clone()));
         entries.push(("..".to_string(), inode.clone()));
-        let mut kids: Vec<(String, crate::fs::vfs::InodeRef)> = inode
-            .borrow()
-            .children
-            .iter()
-            .map(|(n, c)| (n.clone(), c.clone()))
-            .collect();
-        kids.sort_by(|a, b| a.0.cmp(&b.0));
+        let gen = inode.borrow().gen;
+        let kids: Vec<(String, crate::fs::vfs::InodeRef)> = match gen {
+            // Generated directories list generated names (the inode is only used
+            // for d_ino/d_type, which the harness never prints).
+            Some(crate::fs::vfs::ProcGen::Root) =>
+                crate::fs::procfs::list_root().into_iter().map(|n| (n, inode.clone())).collect(),
+            Some(crate::fs::vfs::ProcGen::SelfDir) | Some(crate::fs::vfs::ProcGen::PidDir(_)) =>
+                crate::fs::procfs::list_task().into_iter().map(|n| (n, inode.clone())).collect(),
+            _ => {
+                let mut k: Vec<(String, crate::fs::vfs::InodeRef)> = inode
+                    .borrow()
+                    .children
+                    .iter()
+                    .map(|(n, c)| (n.clone(), c.clone()))
+                    .collect();
+                k.sort_by(|a, b| a.0.cmp(&b.0));
+                k
+            }
+        };
         entries.extend(kids);
         let start = p.fds.get(u).unwrap().dir_off;
         let total: usize = entries

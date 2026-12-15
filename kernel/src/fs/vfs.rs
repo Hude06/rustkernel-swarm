@@ -81,6 +81,28 @@ pub enum InodeKind {
     Link,
 }
 
+/// What a generated (/proc, /sys) inode is. Stored on `Inode::gen`; the VFS
+/// read / readdir / readlink paths call into `fs::procfs` to produce bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProcGen {
+    /// The /proc root: children are one dir per live pid plus `self`.
+    Root,
+    /// /proc/self: a task directory for the reading task.
+    SelfDir,
+    /// /proc/<pid>: a task directory.
+    PidDir(u32),
+    /// A task file (comm, cmdline, stat, status); the u32 is the task pid
+    /// (0 = the reading task).
+    Comm(u32),
+    Cmdline(u32),
+    Stat(u32),
+    Status(u32),
+    /// A task readlink (exe, cwd, fd/1); the u32 is the task pid (0 = reader).
+    Exe(u32),
+    Cwd(u32),
+    Fd1(u32),
+}
+
 /// One inode: its type, mode, owners, contents and (for directories) children.
 pub struct Inode {
     /// Unique file serial number, reported as st_ino. Userspace tools (tar,
@@ -105,9 +127,37 @@ pub struct Inode {
     pub nlink: usize,
     /// Truncate-to size override; None means the size is `data.len()`.
     pub size: Option<usize>,
+    /// For generated pseudo-filesystem inodes (/proc, /sys): what to produce.
+    pub gen: Option<ProcGen>,
 }
 
 pub type InodeRef = Rc<RefCell<Inode>>;
+
+/// One mounted filesystem: `mntpoint` (absolute path in the root tree) is
+/// served by `root` from now on. `fstype` is the Linux source/fstype string.
+pub struct Mount {
+    pub mntpoint: String,
+    pub fstype: String,
+    pub root: InodeRef,
+}
+
+/// The mount table (single CPU, so a plain static vec is enough).
+static mut MOUNTS: Vec<Mount> = Vec::new();
+
+/// Record a mount at `mntpoint` serving `root`.
+pub fn add_mount(mntpoint: &str, fstype: &str, root: InodeRef) {
+    // SAFETY: single CPU, no preemption.
+    unsafe {
+        MOUNTS.retain(|m| m.mntpoint != mntpoint);
+        MOUNTS.push(Mount { mntpoint: mntpoint.to_string(), fstype: fstype.to_string(), root });
+    }
+}
+
+/// The root inode mounted exactly at `path`, if any.
+pub fn find_mount(path: &str) -> Option<InodeRef> {
+    // SAFETY: single CPU.
+    unsafe { MOUNTS.iter().find(|m| m.mntpoint == path).map(|m| m.root.clone()) }
+}
 
 /// st_ino allocator: Linux never reuses an inode number while it is alive.
 static NEXT_INO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -126,6 +176,7 @@ pub fn inode(kind: InodeKind, mode: u32) -> InodeRef {
         xattrs: Vec::new(),
         nlink: 1,
         size: None,
+        gen: None,
     }))
 }
 
@@ -232,11 +283,23 @@ fn walk(root: &InodeRef, path: &str, follow_last: bool) -> Result<InodeRef, isiz
     let trailing_slash = path.ends_with('/');
     // The ancestors of the current inode; `stack.last()` is where we are.
     let mut stack: Vec<InodeRef> = vec![root.clone()];
+    // The absolute path `stack.last()` denotes, so mountpoints can be matched.
+    let mut cur_path = String::new();
     // Components still to walk, in reverse (so pushing a link target is cheap).
     let mut todo: Vec<String> = path.split('/').filter(|c| !c.is_empty()).rev().map(|c| c.to_string()).collect();
     let mut links = 0;
     while let Some(comp) = todo.pop() {
-        let cur = stack.last().unwrap().clone();
+        let mut cur = stack.last().unwrap().clone();
+        // Mount switch: if the current path is a mountpoint, descend into the
+        // mounted filesystem's root instead of the underlying directory.
+        if let Some(mroot) = find_mount(&cur_path) {
+            *stack.last_mut().unwrap() = mroot.clone();
+            cur = mroot;
+        }
+        // Generated pseudo-directories keep their children in step with live tasks.
+        if matches!(cur.borrow().gen, Some(ProcGen::Root) | Some(ProcGen::SelfDir) | Some(ProcGen::PidDir(_))) {
+            super::procfs::sync_children(&cur);
+        }
         if !matches!(cur.borrow().kind, InodeKind::Dir) {
             return Err(ENOTDIR);
         }
@@ -245,6 +308,13 @@ fn walk(root: &InodeRef, path: &str, follow_last: bool) -> Result<InodeRef, isiz
             ".." => {
                 if stack.len() > 1 {
                     stack.pop();
+                    let mut p = cur_path.clone();
+                    if let Some(k) = p.rfind('/') {
+                        p.truncate(k);
+                    } else {
+                        p.clear();
+                    }
+                    cur_path = p;
                 }
                 continue;
             }
@@ -264,13 +334,20 @@ fn walk(root: &InodeRef, path: &str, follow_last: bool) -> Result<InodeRef, isiz
             }
             if target.starts_with('/') {
                 stack.truncate(1);
+                cur_path.clear();
             }
             for c in target.split('/').filter(|c| !c.is_empty()).rev() {
                 todo.push(c.to_string());
             }
             continue;
         }
+        cur_path.push('/');
+        cur_path.push_str(&comp);
         stack.push(next);
+    }
+    // If the resolved path is itself a mountpoint, serve the mounted root.
+    if let Some(m) = find_mount(&cur_path) {
+        return Ok(m);
     }
     let end = stack.pop().unwrap();
     if trailing_slash && !matches!(end.borrow().kind, InodeKind::Dir) {
@@ -727,6 +804,10 @@ impl Pipe {
 impl OpenFile {
     /// A copy sharing this description's inode and pipe (a dup).
     pub fn clone_of(&self) -> OpenFile {
+        // A duplicated description counts as another reference to the socket.
+        if let Some(s) = &self.sock {
+            s.borrow_mut().refs += 1;
+        }
         OpenFile {
             inode: self.inode.clone(),
             offset: self.offset,
@@ -847,7 +928,10 @@ impl ReadFile for OpenFile {
             loop {
                 {
                     let mut sk = s.borrow_mut();
-                    if !sk.rx.is_empty() || sk.shutdown & 1 != 0 {
+                    if !sk.rx.is_empty() || sk.shutdown & 1 != 0 || sk.peer_closed {
+                        if sk.rx.is_empty() && sk.peer_closed {
+                            return Ok(0); // drained and the peer is gone: EOF
+                        }
                         return sk.recv_from_self(buf);
                     }
                     if self.flags & O_NONBLOCK != 0 {
@@ -902,14 +986,26 @@ impl ReadFile for OpenFile {
                 crate::task::yield_now();
             }
         }
-        let kind = self.inode.borrow().kind;
+        let inode = self.inode.clone();
+        let kind = inode.borrow().kind;
         if matches!(kind, InodeKind::Dir) {
             return Err(EISDIR);
         }
         match kind {
             InodeKind::Chr(_) => self.device_read(buf),
             _ => {
-                let data = &self.inode.borrow().data;
+                // Generated pseudo-files (/proc) produce their bytes on read.
+                if let Some(g) = inode.borrow().gen {
+                    let data = super::procfs::read_file(g, self.offset);
+                    if self.offset >= data.len() {
+                        return Ok(0);
+                    }
+                    let n = core::cmp::min(buf.len(), data.len() - self.offset);
+                    buf[..n].copy_from_slice(&data[self.offset..self.offset + n]);
+                    self.offset += n;
+                    return Ok(n);
+                }
+                let data = &inode.borrow().data;
                 if self.offset >= data.len() {
                     return Ok(0);
                 }

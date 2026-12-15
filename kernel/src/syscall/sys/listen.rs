@@ -18,7 +18,7 @@ pub fn call(args: &Args) -> isize {
         None => return -ENOTSOCK,
     };
     let mut s = sk.borrow_mut();
-    if s.path.is_none() {
+    if s.path.is_none() && s.laddr.is_none() {
         return -EINVAL; // not bound
     }
     s.listening = true;

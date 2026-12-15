@@ -1,0 +1,16 @@
+busybox-static_1%3a1.37.0-6+b9_amd64.deb
+linux-image-6.12.121+deb13-amd64_6.12.121-1_amd64.deb
+linux-image-amd64_6.12.121-1_amd64.deb
+1d041a799fbe403db42d6f7f5b446bf8f8ae61266b7884690fab0d84dcb144b0  /opt/ref/vmlinuz
+7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd  /opt/ref/busybox
+3bba96eabb5911523b0e21ad882f266fba9b94fb6e3ad2767e9d79ef44c1c414  /opt/ref/modules/crc16.ko
+6a4f545d5d656a02c20f3068a2cee207762d5ce99222a8068afa743e0b006bf6  /opt/ref/modules/crc32c_generic.ko
+197f6ba121f3073abd63d6a0a0af79f11b3f5a7fa30c5f5fcd50ccfbd4ba1e47  /opt/ref/modules/ext4.ko
+390862bcde4e761dd5d7becc8e653c061d5092f8a6d34edf7badd0738157783b  /opt/ref/modules/jbd2.ko
+f2947cc287ea51a2a360234da928be4b0839edb8c214c95472060f40d40e6b78  /opt/ref/modules/libcrc32c.ko
+e3ce69c8042bf3cd4b423c78ef07478629659bd760c1d1ac1c0cb612a4b3e1b1  /opt/ref/modules/mbcache.ko
+f673834e48a9b1de06257af4bb2ce1254c1755e9074fcaf9da783894017fe8ab  /opt/ref/modules/virtio_blk.ko
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+host amd64
+x86_64-linux-gnu-gcc (Debian 14.2.0-19) 14.2.0
+QEMU emulator version 10.0.13 (Debian 1:10.0.13+ds-0+deb13u1)
