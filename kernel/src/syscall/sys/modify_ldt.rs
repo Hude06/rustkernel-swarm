@@ -2,9 +2,10 @@
 //!
 //! Reference behaviour (probed):
 //! - func 0 reads the LDT out. A zero count answers 0. A valid buffer gets
-//!   the count back for counts up to 256 and for the full 65536, and 0 in
-//!   between. A bad pointer answers 0 while the LDT holds no entries and
-//!   -EFAULT once it does.
+//!   the byte count back for any count up to the full 65536 (the reference
+//!   copies the whole buffer and returns how many bytes it moved, whether
+//!   or not the LDT holds entries). A bad pointer answers 0 while the LDT
+//!   holds no entries and -EFAULT once it does.
 //! - funcs 1 and 0x11 write a descriptor: the count must be 16 and the
 //!   descriptor must be useable or not-present (else -EINVAL); the entry
 //!   must be < 8192. A present descriptor occupies its slot.
@@ -55,10 +56,8 @@ pub fn call(args: &Args) -> isize {
                 } else {
                     q(-EFAULT)
                 }
-            } else if bc <= 256 || bc == LDT_SIZE {
-                bc as isize
             } else {
-                0
+                bc as isize
             }
         }
         1 | 0x11 => {
