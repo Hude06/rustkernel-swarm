@@ -622,6 +622,7 @@ pub trait SeekFile {
 /// An open file description: an inode plus the offset and flags the process
 /// opened it with. Several fds can share one description (dup), and each has
 /// its own offset.
+#[derive(Clone)]
 pub struct OpenFile {
     pub inode: InodeRef,
     pub offset: usize,
@@ -639,6 +640,8 @@ pub struct OpenFile {
     pub ev: Option<Rc<RefCell<EventSrc>>>,
     /// Set for epoll fds: the list of watched fds and their events.
     pub ep: Option<Rc<RefCell<Epoll>>>,
+    /// Set for socket fds (AF_UNIX).
+    pub sock: Option<super::socket::SockRef>,
     /// This description's flock state: 0 = unlocked, else the lock type
     /// (LOCK_SH 1 or LOCK_EX 2). flock is per open file description.
     pub flock: u32,
@@ -700,8 +703,8 @@ impl Pipe {
         let r = Rc::new(());
         let w = Rc::new(());
         let pipe = Rc::new(RefCell::new(Pipe { buf: Vec::new(), read_end: Rc::downgrade(&r), write_end: Rc::downgrade(&w) }));
-        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r), ev: None, ep: None, flock: 0 };
-        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w), ev: None, ep: None, flock: 0 };
+        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r), ev: None, ep: None, sock: None, flock: 0 };
+        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w), ev: None, ep: None, sock: None, flock: 0 };
         (rf, wf)
     }
     /// Fds open on the read end.
@@ -726,12 +729,13 @@ impl OpenFile {
             pipe_end: self.pipe_end.clone(),
             ev: self.ev.clone(),
             ep: self.ep.clone(),
+            sock: self.sock.clone(),
             flock: self.flock,
         }
     }
 
     pub fn new(inode: InodeRef, flags: u32) -> Self {
-        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None, ep: None, flock: 0 }
+        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None, ep: None, sock: None, flock: 0 }
     }
 
     /// An event-source fd (eventfd and friends), readable and writable.
@@ -745,6 +749,7 @@ impl OpenFile {
             pipe_end: None,
             ev: Some(Rc::new(RefCell::new(EventSrc { kind, counter, sem, mask, next_wd: 1, wds: alloc::vec::Vec::new(), msgs: alloc::vec::Vec::new() }))),
             ep: None,
+            sock: None,
             flock: 0,
         }
     }
@@ -760,6 +765,7 @@ impl OpenFile {
             pipe_end: None,
             ev: Some(src),
             ep: None,
+            sock: None,
             flock: 0,
         }
     }
@@ -775,8 +781,14 @@ impl OpenFile {
             pipe_end: None,
             ev: None,
             ep: Some(Rc::new(RefCell::new(Epoll { items: alloc::vec::Vec::new() }))),
+            sock: None,
             flock: 0,
         }
+    }
+
+    /// A socket fd: the shared socket plus open flags.
+    pub fn sock_of(sock: super::socket::SockRef, flags: u32) -> Self {
+        OpenFile { inode: null_inode(), offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None, ep: None, sock: Some(sock), flock: 0 }
     }
 
     pub fn writable(&self) -> bool {
@@ -820,6 +832,23 @@ impl ReadFile for OpenFile {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, isize> {
         if !self.readable() {
             return Err(EBADF);
+        }
+        if let Some(s) = self.sock.clone() {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                {
+                    let mut sk = s.borrow_mut();
+                    if !sk.rx.is_empty() || sk.shutdown & 1 != 0 {
+                        return sk.recv_from_self(buf);
+                    }
+                    if self.flags & O_NONBLOCK != 0 {
+                        return Err(EAGAIN);
+                    }
+                }
+                crate::task::yield_now();
+            }
         }
         if let Some(ev) = self.ev.clone() {
             // Event sources read as an 8-byte little-endian value; the
@@ -891,6 +920,23 @@ impl WriteFile for OpenFile {
         if !self.writable() {
             return Err(EBADF);
         }
+        if let Some(s) = self.sock.clone() {
+            let mut done = 0;
+            loop {
+                {
+                    let mut sk = s.borrow_mut();
+                    let n = sk.send_to_peer(&buf[done..])?;
+                    done += n;
+                    if done == buf.len() {
+                        return Ok(done);
+                    }
+                    if self.flags & O_NONBLOCK != 0 {
+                        return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                    }
+                }
+                crate::task::yield_now();
+            }
+        }
         if let Some(ev) = self.ev.clone() {
             // Only eventfd takes writes: exactly 8 bytes added to the counter.
             if ev.borrow().kind != EvKind::Eventfd {
@@ -950,7 +996,7 @@ impl WriteFile for OpenFile {
 
 impl SeekFile for OpenFile {
     fn seek(&mut self, pos: SeekFrom) -> Result<usize, isize> {
-        if self.pipe.is_some() || self.ev.is_some() {
+        if self.pipe.is_some() || self.ev.is_some() || self.sock.is_some() || self.ep.is_some() {
             return Err(ESPIPE);
         }
         let len = self.inode.borrow().data.len();
