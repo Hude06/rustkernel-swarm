@@ -50,13 +50,6 @@ fn page_offset(v: usize) -> usize {
 // Tables are addressed by physical address and reached through the direct map.
 #[inline]
 unsafe fn read(table: usize, index: usize) -> u64 {
-<<<<<<< HEAD
-    ptr::read_volatile((super::phys_to_virt(table) + index * 8) as *const u64)
-}
-#[inline]
-unsafe fn write(table: usize, index: usize, value: u64) {
-    ptr::write_volatile((super::phys_to_virt(table) + index * 8) as *mut u64, value);
-=======
     // `table` is a physical address; reach it through the direct map so the
     // walk works while a user CR3 (which shadows the identity map) is live.
     ptr::read_volatile(phys_to_virt(table + index * 8) as *const u64)
@@ -64,7 +57,6 @@ unsafe fn write(table: usize, index: usize, value: u64) {
 #[inline]
 unsafe fn write(table: usize, index: usize, value: u64) {
     ptr::write_volatile(phys_to_virt(table + index * 8) as *mut u64, value);
->>>>>>> origin/main
     // Make the write visible to the MMU before anything reads the table again.
     core::arch::asm!("mfence", options(nomem, nostack, preserves_flags));
 }
@@ -152,12 +144,6 @@ impl AddressSpace {
             // half is free for user mappings and nothing there aliases kernel
             // memory.
             write(pml4.addr(), 0, ent(pdpt.addr(), PRESENT | WRITE));
-<<<<<<< HEAD
-            write(pdpt.addr(), 0, ent(pd.addr(), PRESENT | WRITE));
-            write(pd.addr(), 0, PRESENT | WRITE | PSE);
-            // High half: share the kernel's direct map of physical memory.
-            write(pml4.addr(), 256, read(boot_pml4().addr(), 256));
-=======
             // Copy the kernel's PDPT (boot_pml4[0]) into the new PDPT, so the
             // identity-mapped kernel half is reachable through fresh tables.
             let boot_pdpt = (read(boot_pml4().addr(), 0) & ADDR_MASK) as usize;
@@ -171,7 +157,6 @@ impl AddressSpace {
             zero_table(pdpt2.addr());
             clone_table(boot_pdpt, pdpt2.addr(), 3);
             write(pml4.addr(), 256, ent(pdpt2.addr(), PRESENT | WRITE));
->>>>>>> origin/main
         }
         Ok(AddressSpace { pml4, owned: true })
     }

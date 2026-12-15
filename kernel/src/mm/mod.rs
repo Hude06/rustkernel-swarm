@@ -19,19 +19,6 @@ use crate::boot::BootInfo;
 use crate::mm::frame::Region;
 use crate::mm::pagetable::{AddressSpace, PageFlags};
 
-<<<<<<< HEAD
-/// Where the kernel sees physical memory: the first 4 GiB, mapped again at the
-/// bottom of the higher half (PML4 slot 256, set up in `boot`). Every user
-/// address space shares this slot, so the kernel reaches frames, page tables
-/// and its heap the same way whatever CR3 holds, and user mappings in the low
-/// half never shadow kernel memory.
-pub const PHYS_OFF: usize = 0xffff_8000_0000_0000;
-
-/// The direct-map address of physical address `pa` (below 4 GiB).
-#[inline]
-pub const fn phys_to_virt(pa: usize) -> usize {
-    pa + PHYS_OFF
-=======
 /// Base of the high-half direct map: virtual 0xffff8000_00000000 + phys maps
 /// the first 4 GiB (set up in `crate::boot` as PML4[256]). The identity map
 /// (PML4[0]) is shadowed by user mappings while a user CR3 is live, so every
@@ -42,7 +29,6 @@ pub const DIRECT_MAP_BASE: usize = 0xffff_8000_0000_0000;
 #[inline]
 pub const fn phys_to_virt(p: usize) -> usize {
     DIRECT_MAP_BASE + p
->>>>>>> origin/main
 }
 
 /// Build the frame allocator from `info`, reserving the kernel image and the

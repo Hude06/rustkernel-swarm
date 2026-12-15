@@ -86,15 +86,6 @@ global_asm!(
     .global syscall_entry
     .type syscall_entry, @function
 syscall_entry:
-<<<<<<< HEAD
-    /* The CPU has already: RIP<-RCX, RFLAGS<-R11 & ~FMASK (IF off),
-       CS/SS<-STAR. RSP is still the user's: switch to the task's kernel stack
-       and build a UserFrame (see the struct). The six argument registers are
-       pushed so they form a contiguous Args block (a0 lowest). */
-    mov [rip + USER_RSP_SCRATCH], rsp
-    mov rsp, [rip + KSTACK_TOP]
-    push qword ptr [rip + USER_RSP_SCRATCH]  /* user RSP          */
-=======
     /* The CPU has already: RCX<-RIP, R11<-RFLAGS, RFLAGS &= ~FMASK (IF
        clear), CS/SS<-STAR. It does NOT switch stacks: RSP is still the user
        stack. Park the user RSP, move to the ring-0 stack (single CPU, IF
@@ -105,7 +96,6 @@ syscall_entry:
     mov [rip + {user_rsp}], rsp
     mov rsp, [rip + {kstack_top}]
     push qword ptr [rip + {user_rsp}]  /* user RSP           */
->>>>>>> origin/main
     push rax            /* nr                                */
     push rcx            /* user RIP                          */
     push r11            /* user RFLAGS                       */
@@ -148,11 +138,7 @@ syscall_exit:
     pop r11            /* user RFLAGS */
     pop rcx            /* user RIP    */
     pop rax            /* return value */
-<<<<<<< HEAD
-    pop rsp            /* user RSP    */
-=======
     pop rsp            /* user RSP     */
->>>>>>> origin/main
     sysretq
 
     /* context_switch(save: *mut usize, next_rsp: usize): save the callee-saved

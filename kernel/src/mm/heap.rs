@@ -114,11 +114,7 @@ unsafe impl GlobalAlloc for KernelHeap {
             }
             let count = (need + FRAME_SIZE - 1) / FRAME_SIZE;
             let first = match frames().alloc_contig(count) {
-<<<<<<< HEAD
-                Some(f) => super::phys_to_virt(f.addr()),
-=======
                 Some(f) => phys_to_virt(f.addr()),
->>>>>>> origin/main
                 None => return core::ptr::null_mut(),
             };
             // Place the block so its data meets the requested alignment; the
@@ -147,13 +143,8 @@ unsafe impl GlobalAlloc for KernelHeap {
                 Some(f) => f,
                 None => return core::ptr::null_mut(),
             };
-<<<<<<< HEAD
-            *bump = super::phys_to_virt(frame.addr());
-            *bump_end = *bump + FRAME_SIZE;
-=======
             *bump = phys_to_virt(frame.addr());
             *bump_end = phys_to_virt(frame.addr()) + FRAME_SIZE;
->>>>>>> origin/main
             b = *bump;
             let off = (b + HEADER) % align;
             if off != 0 {
