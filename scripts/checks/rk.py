@@ -1346,45 +1346,49 @@ int main(void) {{
             printf("\\n");
         }}
     }}
-    /* Q: a named child, read through /proc/<pid> */
-    int qpipe[2];
-    if (pipe(qpipe) != 0) return 96;
+    /* Q: a named child, read through /proc/<pid>. The child signals it is
+     * alive on qpipe, then blocks reading qblock (the parent holds no write
+     * end, so the read sleeps and yields the CPU) instead of pausing or
+     * sleeping, which this cooperative kernel would spin on. The parent reads
+     * the child's comm and state, then leaves it blocked; no signals or
+     * timers are needed. */
+    int qpipe[2], qblock[2];
+    if (pipe(qpipe) != 0 || pipe(qblock) != 0) return 96;
     pid_t p = fork();
     if (p == 0) {{
         close(qpipe[0]);
         prctl(PR_SET_NAME, CHILD_NAME, 0, 0, 0);
-        struct timespec ts = {{ NAP_MS / 1000, (NAP_MS % 1000) * 1000000L }};
-        nanosleep(&ts, NULL);
         char c = 'k';
         ssize_t w = write(qpipe[1], &c, 1);
         (void)w;
-        close(qpipe[1]);
-        for (;;) pause(); /* stay alive and sleeping until the parent kills us */
+        char d;
+        for (;;) {{ /* block here until the VM shuts down */
+            ssize_t r = read(qblock[0], &d, 1);
+            if (r <= 0) break;
+        }}
+        _exit(0);
     }}
     close(qpipe[1]);
+    close(qblock[1]); /* parent holds no write end: the child's read stays blocked */
     {{ char c; ssize_t n = read(qpipe[0], &c, 1); (void)n; }}
     close(qpipe[0]);
+    close(qblock[0]);
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/comm", (int)p);
     read_small(path, buf, sizeof buf);
     buf[strcspn(buf, "\\n")] = 0;
     printf("Q childcomm %s\\n", buf);
     snprintf(path, sizeof path, "/proc/%d/stat", (int)p);
-    /* The child writes the pipe then calls pause(); poll its state until it is
-     * observably S so the printed state is deterministic on both sides. */
+    /* Poll the child's state until it is observably S (it blocks almost at
+     * once, so this settles in a couple of reads) for deterministic output. */
     char cstate = '?';
     for (int tries = 0; tries < 400; tries++) {{
         read_small(path, buf, sizeof buf);
         char *sp = strrchr(buf, ')');
         cstate = sp ? *(sp + 2) : '?';
         if (cstate == 'S') break;
-        struct timespec ts = {{ 0, 5 * 1000000L }};
-        nanosleep(&ts, NULL);
     }}
     printf("Q childstate %c\\n", cstate);
-    int status;
-    kill(p, SIGKILL);
-    wait4(p, &status, 0, NULL);
     /* R: /sys basics */
     {{
         DIR *d = opendir("/sys");
