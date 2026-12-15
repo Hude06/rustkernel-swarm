@@ -28,11 +28,11 @@ pub fn call(args: &Args) -> isize {
     if ms == 0 {
         return 0;
     }
-    let deadline = crate::task::ticks() + ms;
+    let deadline = crate::task::ticks_ms() + ms;
     loop {
         if sig_ready() {
             if rem != 0 {
-                let left = deadline.saturating_sub(crate::task::ticks());
+                let left = deadline.saturating_sub(crate::task::ticks_ms());
                 let mut r = [0u8; 16];
                 r[0..8].copy_from_slice(&(left / 1000).to_le_bytes());
                 r[8..16].copy_from_slice(&((left % 1000) * 1_000_000).to_le_bytes());
@@ -40,7 +40,7 @@ pub fn call(args: &Args) -> isize {
             }
             return -EINTR;
         }
-        if crate::task::ticks() >= deadline {
+        if crate::task::ticks_ms() >= deadline {
             return 0;
         }
         crate::task::yield_now();

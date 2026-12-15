@@ -7,6 +7,7 @@ pub mod gdt;
 pub mod idt;
 pub mod msr;
 pub mod syscall;
+pub mod timer;
 
 /// Load the GDT, TSS and IDT. Call once, on the boot CPU, before enabling interrupts.
 pub fn init() {

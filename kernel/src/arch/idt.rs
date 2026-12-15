@@ -10,17 +10,15 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
+use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, USER_CS, USER_DS};
 
 pub const BREAKPOINT: u64 = 3;
 pub const DOUBLE_FAULT: u64 = 8;
-/// The 8259 IRQ0 line, mapped to vector 32 (the PIT timer).
-pub const TIMER: u64 = 32;
 
 global_asm!(
     r#"
     .section .text
-    .irp n, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31,32
+    .irp n, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31
 isr_stub_\n:
     push 0
     push \n
@@ -75,7 +73,7 @@ isr_common:
     .p2align 3
     .global isr_stubs
 isr_stubs:
-    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     .quad isr_stub_\n
     .endr
     "#,
@@ -84,8 +82,68 @@ isr_stubs:
 
 extern "C" {
     /// Entry stubs for vectors 0-31, in vector order.
-    static isr_stubs: [u64; 33];
+    static isr_stubs: [u64; 32];
+    /// Entry stubs for vectors 32-47 (the PIC IRQs), in vector order.
+    static irq_stubs: [u64; 16];
 }
+
+global_asm!(
+    r#"
+    .section .text
+    .irp n, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
+irq_stub_\n:
+    push 0
+    push \n
+    jmp irq_common
+    .endr
+
+irq_common:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    cld
+    call {handler}
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 16
+    iretq
+
+    .section .rodata
+    .p2align 3
+    .global irq_stubs
+irq_stubs:
+    .irp n, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
+    .quad irq_stub_\n
+    .endr
+    "#,
+    handler = sym irq,
+);
 
 /// What `isr_common` leaves on the stack: saved registers (last pushed first), the stub's
 /// vector and error code, then the CPU's interrupt frame.
@@ -164,11 +222,15 @@ pub(super) fn init() {
     unsafe {
         let idt = &raw mut IDT;
         let stubs = &raw const isr_stubs;
-        for v in 0..33 {
+        let irqs = &raw const irq_stubs;
+        for v in 0..32 {
             let ist = if v as u64 == DOUBLE_FAULT { IST_DOUBLE_FAULT } else { 0 };
             // int3 may be used from user space (debuggers), as on Linux.
             let dpl = if v as u64 == BREAKPOINT { 3 } else { 0 };
             (*idt)[v] = Gate::new((*stubs)[v], ist, dpl);
+        }
+        for v in 32..48 {
+            (*idt)[v] = Gate::new((*irqs)[v - 32], 0, 0);
         }
         let ptr = DescriptorPointer { limit: (size_of::<[Gate; 256]>() - 1) as u16, base: idt as u64 };
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
@@ -226,64 +288,7 @@ fn cr2() -> u64 {
     v
 }
 
-/// The PIT timer interrupt: acknowledge the 8259, count every task's
-/// ITIMER_REAL/alarm down, and deliver a ready signal when the interrupted
-/// context was user mode.
-fn timer_irq(f: &mut Frame) {
-    // SAFETY: writing the 8259's end-of-interrupt bit; we are in the handler.
-    unsafe { asm!("out 0x20, al", in("al") 0x20u8, options(nomem, nostack, preserves_flags)) };
-    if crate::task::current_pid() == 0 {
-        return; // no task yet (boot self-tests)
-    }
-    // Normalize the frame's segments before iretq. For a ring-3 interrupt the
-    // CPU may push the TSS GDT slots (0x33/0x2b) instead of the real user
-    // segments. Observed on the pause(2) syscall (which re-enables IF and
-    // yields): the timer can fire mid stack-switch and the CPU pushes
-    // data-segment values (CS=0x10/SS=0x18); `iretq` to a data-segment CS
-    // #GPs. Force the correct pair for the interrupted privilege level.
-    if f.cs & 3 == 3 {
-        f.cs = USER_CS as u64;
-        f.ss = USER_DS as u64;
-    } else {
-        f.cs = KERNEL_CS as u64;
-        f.ss = KERNEL_DS as u64;
-    }
-    crate::task::tick_timers();
-    if f.cs & 3 == 3 {
-        crate::signal::deliver::deliver_isr(f);
-    }
-}
-
-/// Program the PIT (channel 0, rate generator, ~1000 Hz) and unmask IRQ0.
-/// Call once after the IDT is loaded.
-pub fn timer_init() {
-    // SAFETY: programming the 8259 mask and the PIT; interrupts are off here.
-    unsafe {
-        asm!("out 0x43, al", in("al") 0x36u8, options(nomem, nostack, preserves_flags)); // ch0, lo/hi, mode 3, binary
-        asm!("out 0x40, al", in("al") 169u8, options(nomem, nostack, preserves_flags)); // 1193 low  (1193182/1000)
-        asm!("out 0x40, al", in("al") 4u8, options(nomem, nostack, preserves_flags)); //   1193 high
-        // Explicit ICW sequence: master base 0x20, slave base 0x28, 8086 mode.
-        asm!("out 0x20, al", in("al") 0x11u8, options(nomem, nostack, preserves_flags));
-        asm!("out 0x21, al", in("al") 0x20u8, options(nomem, nostack, preserves_flags));
-        asm!("out 0x21, al", in("al") 0x04u8, options(nomem, nostack, preserves_flags));
-        asm!("out 0x21, al", in("al") 0x01u8, options(nomem, nostack, preserves_flags));
-        asm!("out 0xa1, al", in("al") 0x11u8, options(nomem, nostack, preserves_flags));
-        asm!("out 0xa1, al", in("al") 0x28u8, options(nomem, nostack, preserves_flags));
-        asm!("out 0xa1, al", in("al") 0x02u8, options(nomem, nostack, preserves_flags));
-        asm!("out 0xa1, al", in("al") 0x01u8, options(nomem, nostack, preserves_flags));
-        asm!("out 0x21, al", in("al") 0xfeu8, options(nomem, nostack, preserves_flags)); // unmask IRQ0 only
-        asm!("out 0xa1, al", in("al") 0xffu8, options(nomem, nostack, preserves_flags));
-        // Enable maskable interrupts so the PIT (IRQ0) actually fires; without
-        // this the alarm/itimer SIGALRM never arrives and pause() hangs.
-        asm!("sti", options(nomem, nostack, preserves_flags));
-    }
-}
-
 extern "C" fn exception(f: &mut Frame) {
-    if f.vector == TIMER {
-        timer_irq(f);
-        return;
-    }
     if f.vector == BREAKPOINT && EXPECT_BREAKPOINT.load(Ordering::SeqCst) {
         BREAKPOINTS.fetch_add(1, Ordering::SeqCst);
         return; // RIP already points past the int3
@@ -325,4 +330,25 @@ extern "C" fn exception(f: &mut Frame) {
     }
     crate::serial::write_byte(b'\n');
     crate::halt();
+}
+
+/// The PIC IRQ handler: end the interrupt and run the scheduler tick. Only
+/// IRQ0 (the PIT) is unmasked, so every IRQ is a timer tick.
+extern "C" fn irq(f: &mut Frame) {
+    super::timer::eoi();
+    // QEMU pushes CS/SS = 0x33/0x2b (the two TSS GDT slots) into the ring-3
+    // interrupt frame on the first interrupt after a fresh entry into user
+    // mode, and `iretq` to a zero descriptor #GPs. Normalize a user frame to
+    // the real user segments (same fix the page-fault path applies).
+    if f.cs & 3 == 3 {
+        f.cs = USER_CS as u64;
+        f.ss = USER_DS as u64;
+    }
+    if crate::task::current_pid() == 0 {
+        return; // no task yet (boot self-tests)
+    }
+    crate::task::timer_tick();
+    if f.cs & 3 == 3 {
+        crate::signal::deliver::deliver_isr(f);
+    }
 }

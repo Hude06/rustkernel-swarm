@@ -61,6 +61,8 @@ pub struct Task {
     /// A blocked syscall to re-run after the handler of an SA_RESTART signal
     /// returns (rt_sigreturn re-dispatches it).
     pub restart: Option<(u64, crate::syscall::Args)>,
+    /// The tick at which a sleeping task wakes (0: not sleeping).
+    pub sleep_ticks: u64,
     /// The signal sent to the parent when this task exits (clone(2)'s low
     /// flag bits). 0 means "no signal": the task is auto-reaped on exit and
     /// is not waitable, as Linux's clone(2) with exit_signal 0 behaves.
@@ -79,16 +81,6 @@ static mut CURRENT: u32 = 0;
 static mut NEXT_PID: u32 = 1;
 /// Where the boot context's RSP goes when /init first runs (never resumed).
 static mut BOOT_RSP: usize = 0;
-/// Millisecond tick counter, incremented by the timer interrupt; the clock
-/// nanosleep/usleep deadlines are measured against it.
-static mut TICKS: u64 = 0;
-
-/// The monotonic millisecond tick count (1 tick per timer interrupt).
-pub fn ticks() -> u64 {
-    // SAFETY: single CPU; the timer interrupt is the only writer.
-    unsafe { TICKS }
-}
-
 #[allow(static_mut_refs)]
 fn tasks() -> &'static mut Vec<Box<Task>> {
     // SAFETY: single CPU, no preemption: only one kernel path runs at a time.
@@ -142,18 +134,13 @@ pub fn set_restart(nr: u64, args: crate::syscall::Args) {
     current().restart = Some((nr, args));
 }
 
-/// One timer tick (~1 ms): count every task's ITIMER_REAL/alarm down and send
-/// SIGALRM when it reaches zero.
+/// One timer tick (10 ms at the 100 Hz PIT): count every task's
+/// ITIMER_REAL/alarm down and send SIGALRM when it reaches zero.
 pub fn tick_timers() {
-    // SAFETY: single CPU; this is the only writer of TICKS.
-    unsafe { TICKS += 1 };
     for t in tasks().iter_mut() {
         if t.timer_us > 0 {
-            t.timer_us -= 1000;
+            t.timer_us = t.timer_us.saturating_sub(10_000);
             if t.timer_us == 0 {
-                crate::serial::write_bytes(b"TICK ALRM pid=");
-                let pid=t.pid; for sh in (0..32).step_by(4).rev(){crate::serial::write_byte(b"0123456789abcdef"[(( (pid as u64)>>sh)&0xf) as usize]);}
-                crate::serial::write_byte(b'\n');
                 crate::signal::deliver::send(t.pid, 14, crate::signal::deliver::SI_USER, None).ok();
             }
         }
@@ -315,21 +302,82 @@ fn switch_to(ni: usize) {
     unsafe { asys::switch(save, rsp) };
 }
 
-/// The next runnable task after the running one, round robin.
+/// The next runnable task after the running one, round robin. Sleeping tasks
+/// (sleep_ticks in the future) are skipped.
 fn pick_next() -> Option<usize> {
     let ts = tasks();
     let n = ts.len();
+    let now = ticks();
     let start = index_of(current_pid()).map_or(0, |i| i + 1);
-    (0..n).map(|k| (start + k) % n).find(|&i| ts[i].state == State::Runnable)
+    (0..n)
+        .map(|k| (start + k) % n)
+        .find(|&i| ts[i].state == State::Runnable && ts[i].sleep_ticks <= now)
 }
 
 /// Let another runnable task run; returns when this task is picked again.
-/// Blocking waits loop on this.
+/// Blocking waits loop on this. With nothing runnable, halt until the next
+/// timer tick.
 pub fn yield_now() {
-    if let Some(i) = pick_next() {
-        switch_to(i);
+    loop {
+        if let Some(i) = pick_next() {
+            switch_to(i);
+            return;
+        }
+        // SAFETY: interrupts on so the PIT wakes us; hlt returns on any IRQ.
+        unsafe { core::arch::asm!("sti", "hlt", options(nomem, preserves_flags)) };
     }
 }
+
+/// The current tick count (100 Hz PIT ticks).
+fn ticks() -> u64 {
+    // SAFETY: single CPU; only the timer handler and syscall context touch it.
+    unsafe { TICKS }
+}
+
+/// The monotonic millisecond clock derived from the 100 Hz PIT ticks; the
+/// nanosleep/clock_nanosleep deadlines are measured against it.
+pub fn ticks_ms() -> u64 {
+    ticks() * 10
+}
+
+/// Sleep for `n` ticks (the timer wakes the task).
+pub fn sleep(n: u64) {
+    let t = current();
+    t.sleep_ticks = ticks() + n;
+    yield_now();
+}
+
+/// Ticks per scheduling slice.
+const SLICE_N: u64 = 3;
+
+/// The PIT timer tick: wake sleepers whose deadline passed and, every slice,
+/// switch to the next runnable task.
+pub fn timer_tick() {
+    // SAFETY: single CPU; the timer handler is the only writer.
+    unsafe {
+        TICKS += 1;
+        SLICE -= 1;
+    }
+    tick_timers();
+    let now = ticks();
+    let ts = tasks();
+    for t in ts.iter_mut() {
+        if t.sleep_ticks != 0 && t.sleep_ticks <= now {
+            t.sleep_ticks = 0;
+        }
+    }
+    // SAFETY: single CPU; the timer handler is the only writer.
+    let slice = unsafe { SLICE };
+    if slice == 0 {
+        unsafe { SLICE = SLICE_N };
+        if let Some(i) = pick_next() {
+            switch_to(i);
+        }
+    }
+}
+
+static mut TICKS: u64 = 0;
+static mut SLICE: u64 = SLICE_N;
 
 /// Create /init (pid 1) from a loaded image and run it. Never returns.
 pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, files: crate::syscall::proc::Proc) -> ! {
@@ -351,6 +399,7 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         clear_child_tid: 0,
         timer_us: 0,
         restart: None,
+        sleep_ticks: 0,
         exit_signal: SIGCHLD as i32,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
@@ -418,6 +467,7 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
         timer_us: 0,
         restart: None,
+        sleep_ticks: 0,
         exit_signal,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
