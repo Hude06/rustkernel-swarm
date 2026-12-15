@@ -254,6 +254,7 @@ pub mod mq_getsetattr;
 pub mod kexec_load;
 pub mod waitid;
 pub mod add_key;
+pub mod key_common;
 pub mod request_key;
 pub mod keyctl;
 pub mod ioprio_set;
