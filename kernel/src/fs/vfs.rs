@@ -83,6 +83,9 @@ pub enum InodeKind {
 
 /// One inode: its type, mode, owners, contents and (for directories) children.
 pub struct Inode {
+    /// Unique file serial number, reported as st_ino. Userspace tools (tar,
+    /// cp, find) compare (st_dev, st_ino) pairs, so every inode needs its own.
+    pub ino: u64,
     pub kind: InodeKind,
     /// Full mode, including the file-type bits.
     pub mode: u32,
@@ -106,8 +109,12 @@ pub struct Inode {
 
 pub type InodeRef = Rc<RefCell<Inode>>;
 
+/// st_ino allocator: Linux never reuses an inode number while it is alive.
+static NEXT_INO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
 pub fn inode(kind: InodeKind, mode: u32) -> InodeRef {
     Rc::new(RefCell::new(Inode {
+        ino: NEXT_INO.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         kind,
         mode,
         uid: 0,
