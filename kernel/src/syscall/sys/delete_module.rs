@@ -1,8 +1,11 @@
-//! delete_module(2), x86-64 syscall 176. Linux: https://man7.org/linux/man-pages/man2/delete_module.2.html
-//! Stub: returns -ENOSYS. Its parity item is `delete_module` (ref/sysfuzz/gen/delete_module.c, if listed).
+//! delete_module(2), x86-64 syscall 176.
+//! https://man7.org/linux/man-pages/man2/delete_module.2.html
+//!
+//! Reference behaviour (probed): every call is ENOENT — no module is ever
+//! loaded, so no name (missing, empty or otherwise) exists.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::{errno::ENOENT, Args};
 
 pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+    -ENOENT
 }
