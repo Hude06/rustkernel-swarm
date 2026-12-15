@@ -92,5 +92,10 @@ fn build_stat(inode: &crate::fs::vfs::InodeRef, nofollow: bool) -> alloc::vec::V
     st[28..32].copy_from_slice(&c.uid.to_le_bytes());
     st[32..36].copy_from_slice(&c.gid.to_le_bytes());
     st[48..56].copy_from_slice(&size.to_le_bytes());
+    // st_atim @72, st_mtim @88 (each {sec i64, nsec u64}).
+    st[72..80].copy_from_slice(&c.atime.0.to_le_bytes());
+    st[80..88].copy_from_slice(&(c.atime.1 as u64).to_le_bytes());
+    st[88..96].copy_from_slice(&c.mtime.0.to_le_bytes());
+    st[96..104].copy_from_slice(&(c.mtime.1 as u64).to_le_bytes());
     st
 }
