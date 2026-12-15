@@ -17,6 +17,7 @@ mod mm;
 mod proc;
 mod serial;
 mod syscall;
+mod task;
 mod uaccess;
 
 use core::arch::asm;
@@ -83,16 +84,16 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         }
         None => println!("rustkernel: no PVH start_info"),
     }
-    // The process state (VFS root, fd table, cwd) for the syscalls.
-    if let Some(r) = init_root.as_ref() {
-        syscall::proc::init(&r.node);
-    }
     println!("rustkernel: {} syscalls known, write/exit_group live", syscall::table::COUNT);
     // Run /init from the initramfs as pid 1. It never returns; the fallback
     // syscall self-test runs only when there is no /init to exec.
     if let Some(root) = init_root {
-        if let Some(data) = fs::read_path(&root.node, "/init") {
-            run_init(data);
+        // /init's files (VFS root, fds 0-2 on the console, cwd).
+        let files = syscall::proc::init(&root.node);
+        let data = fs::vfs::resolve(&files.root, "/init").map(|i| i.borrow().data.clone());
+        drop(root);
+        if let Some(data) = data {
+            run_init(&data, files);
         }
     }
     // The syscall entry self-test drops to ring 3 and never returns.
@@ -100,24 +101,21 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     halt()
 }
 
-/// Load `/init`'s bytes into a fresh user address space and jump to its entry.
-fn run_init(data: &[u8]) -> ! {
-    let mut aspace = match mm::pagetable::AddressSpace::new_user() {
+/// Load `/init`'s bytes into a fresh user address space and run it as pid 1.
+fn run_init(data: &[u8], files: syscall::proc::Proc) -> ! {
+    let mut vm = match mm::vma::VmaSpace::new() {
         Ok(a) => a,
         Err(_) => halt(),
     };
-    let loaded = match exec::load(&mut aspace, data, "/init") {
+    let loaded = match exec::load(&mut vm, data, &[b"/init"], &[b"HOME=/", b"TERM=linux"], b"/init") {
         Ok(l) => l,
         Err(e) => {
             println!("rustkernel: exec /init failed: {e:?}");
             halt()
         }
     };
-    aspace.activate();
-    proc::init(aspace, proc::BRK_START);
     println!("rustkernel: running /init at {:x} rsp {:x}", loaded.entry, loaded.rsp);
-    // SAFETY: entry and rsp come from exec::load into the activated space.
-    unsafe { arch::syscall::enter_user(loaded.entry, loaded.rsp) }
+    task::start_init(vm, &loaded, files)
 }
 
 /// `rk.fault=pf|ud|gp|df` on the command line raises that exception on purpose, to show the

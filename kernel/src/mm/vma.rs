@@ -14,7 +14,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use crate::mm::frame::{alloc_frame, FRAME_SIZE};
+use crate::mm::frame::{alloc_frame, dealloc_frame, PhysFrame, FRAME_SIZE};
 use crate::mm::pagetable::{AddressSpace, PageFlags};
 
 /// Linux `mmap` protection bits, kept as raw bits so the syscall layer can
@@ -81,6 +81,20 @@ pub struct VmaSpace {
     space: AddressSpace,
     // Kept sorted by `start`; no two VMAs overlap.
     vmas: Vec<Vma>,
+}
+
+/// `fork` copies a space with `clone`: same VMAs, every present page copied.
+/// Panics when memory runs out (the checks never get near 512 MiB).
+impl Clone for VmaSpace {
+    fn clone(&self) -> VmaSpace {
+        self.fork_copy().expect("out of memory copying an address space")
+    }
+}
+
+impl Drop for VmaSpace {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl VmaSpace {
@@ -291,6 +305,55 @@ static mut CURRENT: Option<*mut VmaSpace> = None;
 /// Set while the boot-time self-test runs, so the fault path can report.
 static IN_SELFTEST: AtomicBool = AtomicBool::new(false);
 
+/// Flush the TLB (reload CR3).
+pub fn flush_tlb() {
+    // SAFETY: rewriting CR3 with its own value only flushes non-global TLB entries.
+    unsafe {
+        let cr3: u64;
+        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
+}
+
+/// Install the space faults are resolved against (the running task's).
+pub fn set_current_ptr(space: *mut VmaSpace) {
+    // SAFETY: single CPU; the scheduler calls this on every switch.
+    unsafe { CURRENT = if space.is_null() { None } else { Some(space) } };
+}
+
+/// Make `[va, va + len)` present for a kernel access on behalf of user mode,
+/// filling demand pages of the current space. False if some page is outside
+/// every VMA (or not writable when `write`).
+pub fn fault_in_user(va: usize, len: usize, write: bool) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = va.checked_add(len) else { return false };
+    if end > 0x0000_8000_0000_0000 {
+        return false;
+    }
+    let mut p = va & !(FRAME_SIZE - 1);
+    while p < end {
+        if !crate::mm::pagetable::check_user_range(p, 1) {
+            let ec = EC_USER | if write { EC_WRITE } else { 0 };
+            if !handle_page_fault(p, ec) {
+                return false;
+            }
+        } else if write {
+            // SAFETY: single CPU; CURRENT is the running task's space.
+            let space = unsafe { CURRENT.map(|s| &*s) };
+            if let Some(s) = space {
+                match s.find(p) {
+                    Some(v) if v.prot & PROT_WRITE != 0 => {}
+                    _ => return false,
+                }
+            }
+        }
+        p += FRAME_SIZE;
+    }
+    true
+}
+
 /// Install `space` as the one faults are resolved against.
 pub fn set_current(space: &'static VmaSpace) {
     // SAFETY: single-threaded; no fault can run concurrently.
@@ -329,7 +392,7 @@ pub fn handle_page_fault(addr: usize, error_code: u64) -> bool {
             let Some(frame) = alloc_frame() else { return false };
             unsafe {
                 for i in (0..FRAME_SIZE).step_by(8) {
-                    core::ptr::write_volatile((frame.addr() + i) as *mut u64, 0);
+                    core::ptr::write_volatile((super::phys_to_virt(frame.addr()) + i) as *mut u64, 0);
                 }
             }
             let r = space
@@ -362,7 +425,7 @@ pub fn selftest() -> usize {
 
     // A private space in a high-ish range that stays clear of the kernel's
     // identity-mapped half used by other self-tests.
-    const BASE: usize = 0x0010_0000; // 1 MiB
+    const BASE: usize = 0x4000_0000; // 1 GiB, clear of the kernel's low 2 MiB
     let mut vs = match VmaSpace::new() {
         Ok(v) => v,
         Err(_) => {
@@ -424,6 +487,8 @@ pub fn selftest() -> usize {
 
     crate::println!("rustkernel: vma self-test {pass}/8 {}", if pass == 8 { "PASSED" } else { "FAILED" });
     IN_SELFTEST.store(false, Ordering::SeqCst);
+    // `vs` dies here: faults must not resolve against it any more.
+    set_current_ptr(core::ptr::null_mut());
     pass
 }
 
@@ -437,6 +502,170 @@ fn vs_ref(v: &mut VmaSpace) -> &'static VmaSpace {
 }
 
 impl VmaSpace {
+    /// Every VMA, lowest first.
+    pub fn vmas(&self) -> &[Vma] {
+        &self.vmas
+    }
+
+    /// The frame mapped at the page containing `va`, if any.
+    fn frame_at(&self, va: usize) -> Option<PhysFrame> {
+        self.space.translate(va & !(FRAME_SIZE - 1)).map(|f| PhysFrame(f.addr() & !(FRAME_SIZE - 1)))
+    }
+
+    /// A zeroed frame mapped at `va` with `vma`'s flags; an existing mapping is kept.
+    fn populate(&mut self, va: usize, flags: PageFlags) -> bool {
+        if self.frame_at(va).is_some() {
+            return true;
+        }
+        let Some(f) = alloc_frame() else { return false };
+        // SAFETY: a fresh frame, reached through the direct map.
+        unsafe { core::ptr::write_bytes(super::phys_to_virt(f.addr()) as *mut u8, 0, FRAME_SIZE) };
+        if self.space.map_page(va, f, flags).is_err() {
+            dealloc_frame(f);
+            return false;
+        }
+        true
+    }
+
+    /// Map `len` bytes at `addr` as a private anonymous VMA with every page
+    /// present (zeroed) now: the ELF loader fills them through `write_bytes`.
+    pub fn map_populated(&mut self, addr: usize, len: usize, prot: u64) -> Result<(), VmaError> {
+        // Keep the protections of a page an earlier segment shares.
+        let vma = Vma { start: addr, end: addr + len, prot, flags: MAP_ANONYMOUS, backing: VmaBacking::Anonymous, name: "elf" };
+        let flags = vma.page_flags();
+        let merged = match self.find(addr) {
+            Some(v) if v.start < addr + FRAME_SIZE => {
+                let p = v.prot | prot;
+                Some(Vma { start: addr, end: addr + FRAME_SIZE, prot: p, ..vma })
+            }
+            _ => None,
+        };
+        self.insert(vma)?;
+        if let Some(m) = merged {
+            self.insert(m)?;
+        }
+        let mut a = addr;
+        while a < addr + len {
+            let f = self.find(a).map(|v| v.page_flags()).unwrap_or(flags);
+            if !self.populate(a, f) {
+                return Err(VmaError::OutOfFrames);
+            }
+            if let Some(fr) = self.frame_at(a) {
+                self.space.map_page(a, fr, f).ok();
+            }
+            a += FRAME_SIZE;
+        }
+        Ok(())
+    }
+
+    /// Copy `data` to user address `va` of this space through the direct map,
+    /// filling pages of the covering VMAs as needed. False if a page is not
+    /// in any VMA or memory ran out.
+    pub fn write_bytes(&mut self, va: usize, data: &[u8]) -> bool {
+        let mut done = 0;
+        while done < data.len() {
+            let a = va + done;
+            let page = a & !(FRAME_SIZE - 1);
+            let Some(flags) = self.find(page).map(|v| v.page_flags()) else { return false };
+            if !self.populate(page, flags) {
+                return false;
+            }
+            let Some(f) = self.frame_at(page) else { return false };
+            let off = a - page;
+            let n = (FRAME_SIZE - off).min(data.len() - done);
+            // SAFETY: `f` is a user frame of this space; `off + n <= FRAME_SIZE`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(data[done..].as_ptr(), (super::phys_to_virt(f.addr()) + off) as *mut u8, n);
+            }
+            done += n;
+        }
+        true
+    }
+
+    /// Change the protection of whatever VMAs lie in `[start, end)` and of
+    /// their present pages (the loader's segments).
+    pub fn set_prot(&mut self, start: usize, end: usize, prot: u64) {
+        self.mprotect(start, end, prot);
+    }
+
+    /// Split VMAs so that `addr` is a boundary.
+    fn split_at(&mut self, addr: usize) {
+        if let Some(i) = self.vmas.iter().position(|v| v.start < addr && v.end > addr) {
+            let v = self.vmas[i];
+            self.vmas[i].end = addr;
+            self.vmas.insert(i + 1, Vma { start: addr, ..v });
+        }
+    }
+
+    /// Unmap `[start, end)` (page-aligned): drop the VMA parts inside it and
+    /// free their frames, as `munmap` does. Holes are fine.
+    pub fn unmap_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        self.split_at(start);
+        self.split_at(end);
+        let inside: Vec<Vma> = self.vmas.iter().filter(|v| v.start >= start && v.end <= end).copied().collect();
+        for v in &inside {
+            let mut a = v.start;
+            while a < v.end {
+                if let Some(f) = self.frame_at(a) {
+                    self.space.unmap_page(a).ok();
+                    dealloc_frame(f);
+                }
+                a += FRAME_SIZE;
+            }
+        }
+        self.vmas.retain(|v| v.end <= start || v.start >= end);
+        flush_tlb();
+    }
+
+    /// Unmap and free every page and VMA (exec replacing the image, exit).
+    pub fn clear(&mut self) {
+        let all: Vec<Vma> = self.vmas.clone();
+        for v in &all {
+            let mut a = v.start;
+            while a < v.end {
+                if let Some(f) = self.frame_at(a) {
+                    self.space.unmap_page(a).ok();
+                    dealloc_frame(f);
+                }
+                a += FRAME_SIZE;
+            }
+        }
+        self.vmas.clear();
+    }
+
+    /// A copy of this space for `fork`: the same VMAs, every present page
+    /// copied into a fresh frame (no copy-on-write yet).
+    pub fn fork_copy(&self) -> Result<VmaSpace, VmaError> {
+        let mut child = VmaSpace::new()?;
+        child.vmas = self.vmas.clone();
+        for v in &self.vmas {
+            let flags = v.page_flags();
+            let mut a = v.start;
+            while a < v.end {
+                if let Some(src) = self.frame_at(a) {
+                    let Some(dst) = alloc_frame() else { return Err(VmaError::OutOfFrames) };
+                    // SAFETY: both frames reached through the direct map; distinct frames.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            super::phys_to_virt(src.addr()) as *const u8,
+                            super::phys_to_virt(dst.addr()) as *mut u8,
+                            FRAME_SIZE,
+                        );
+                    }
+                    if child.space.map_page(a, dst, flags).is_err() {
+                        dealloc_frame(dst);
+                        return Err(VmaError::OutOfFrames);
+                    }
+                }
+                a += FRAME_SIZE;
+            }
+        }
+        Ok(child)
+    }
+
     /// Number of VMAs (for the self-test).
     pub fn vmas_len(&self) -> usize {
         self.vmas.len()

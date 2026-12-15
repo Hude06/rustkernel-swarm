@@ -19,6 +19,19 @@ use crate::boot::BootInfo;
 use crate::mm::frame::Region;
 use crate::mm::pagetable::{AddressSpace, PageFlags};
 
+/// Where the kernel sees physical memory: the first 4 GiB, mapped again at the
+/// bottom of the higher half (PML4 slot 256, set up in `boot`). Every user
+/// address space shares this slot, so the kernel reaches frames, page tables
+/// and its heap the same way whatever CR3 holds, and user mappings in the low
+/// half never shadow kernel memory.
+pub const PHYS_OFF: usize = 0xffff_8000_0000_0000;
+
+/// The direct-map address of physical address `pa` (below 4 GiB).
+#[inline]
+pub const fn phys_to_virt(pa: usize) -> usize {
+    pa + PHYS_OFF
+}
+
 /// Build the frame allocator from `info`, reserving the kernel image and the
 /// loader structures `BootInfo` borrows. `start_info_paddr` is the PVH
 /// start_info address `kmain` received.

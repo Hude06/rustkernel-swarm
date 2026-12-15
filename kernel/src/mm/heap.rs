@@ -103,13 +103,13 @@ unsafe impl GlobalAlloc for KernelHeap {
         // scanned and marked in one pass in the frame allocator, so a failed
         // attempt never leaves stray frames allocated.
         if need > FRAME_SIZE {
-            const MAX_RUN: usize = 64; // 256 KiB per allocation
+            const MAX_RUN: usize = 16384; // 64 MiB per allocation (file contents)
             if need > MAX_RUN * FRAME_SIZE {
                 return core::ptr::null_mut();
             }
             let count = (need + FRAME_SIZE - 1) / FRAME_SIZE;
             let first = match frames().alloc_contig(count) {
-                Some(f) => f.addr(),
+                Some(f) => super::phys_to_virt(f.addr()),
                 None => return core::ptr::null_mut(),
             };
             // Place the block so its data meets the requested alignment; the
@@ -138,8 +138,8 @@ unsafe impl GlobalAlloc for KernelHeap {
                 Some(f) => f,
                 None => return core::ptr::null_mut(),
             };
-            *bump = frame.addr();
-            *bump_end = frame.addr() + FRAME_SIZE;
+            *bump = super::phys_to_virt(frame.addr());
+            *bump_end = *bump + FRAME_SIZE;
             b = *bump;
             let off = (b + HEADER) % align;
             if off != 0 {

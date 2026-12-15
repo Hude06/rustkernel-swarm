@@ -44,6 +44,10 @@ _pvh_start:
     mov eax, offset boot_pdpt
     or eax, 3
     mov dword ptr [boot_pml4], eax
+    /* The same 4 GiB again at 0xffff_8000_0000_0000 (PML4 slot 256): the
+       kernel's direct map of physical memory, which user address spaces share
+       (see mm::PHYS_OFF). */
+    mov dword ptr [boot_pml4 + 256 * 8], eax
 
     xor ecx, ecx
 2:  mov eax, ecx
@@ -65,7 +69,7 @@ _pvh_start:
     jne 3b
 
     mov eax, cr4
-    or eax, 1 << 5               /* PAE */
+    or eax, (1 << 5) | (1 << 9) | (1 << 10)  /* PAE, OSFXSR, OSXMMEXCPT: SSE for user code */
     mov cr4, eax
     mov eax, offset boot_pml4
     mov cr3, eax

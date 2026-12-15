@@ -1,6 +1,7 @@
-//! The single process rustkernel runs today: its VFS root (the unpacked
-//! initramfs), its fd table (fds 0-2 on /dev/console) and its cwd. Syscalls
-//! in `syscall::sys` reach it through `with`.
+//! A process's files: its VFS root (the unpacked initramfs), its fd table
+//! (fds 0-2 on /dev/console for /init) and its cwd. Each task owns one; the
+//! scheduler points the global at the running task's, and syscalls in
+//! `syscall::sys` reach it through `with`.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -20,11 +21,38 @@ pub struct Proc {
     pub cwd: String,
 }
 
-static mut PROC: Option<Proc> = None;
+static mut PROC: *mut Proc = core::ptr::null_mut();
 
-/// Build the process: the VFS tree from the initramfs, fds 0-2 on the
+impl Proc {
+    /// The copy a fork child gets: same root and cwd, every fd duplicated
+    /// (sharing pipes).
+    pub fn fork_clone(&self) -> Proc {
+        Proc { root: self.root.clone(), fds: self.fds.fork_clone(), cwd: self.cwd.clone() }
+    }
+}
+
+/// Point the syscalls at `p` (the scheduler, on every switch).
+pub fn set_current(p: *mut Proc) {
+    // SAFETY: single CPU; only the scheduler writes this.
+    unsafe { PROC = p };
+}
+
+/// `path` made absolute against the cwd (not normalised).
+pub fn absolute(p: &Proc, path: &str) -> String {
+    if path.starts_with('/') {
+        return path.to_string();
+    }
+    let mut s = p.cwd.clone();
+    if !s.ends_with('/') {
+        s.push('/');
+    }
+    s.push_str(path);
+    s
+}
+
+/// Build /init's files: the VFS tree from the initramfs, fds 0-2 on the
 /// console, cwd "/".
-pub fn init(root_node: &crate::fs::Node) {
+pub fn init(root_node: &crate::fs::Node) -> Proc {
     let root = vfs::from_node(root_node);
     // The initramfs root shows up as 0777 on Linux.
     root.borrow_mut().mode = vfs::S_IFDIR | 0o1777;
@@ -33,18 +61,15 @@ pub fn init(root_node: &crate::fs::Node) {
     for _ in 0..3 {
         fds.insert(vfs::OpenFile::new(console.clone(), O_RDWR));
     }
-    unsafe {
-        PROC = Some(Proc { root, fds, cwd: "/".to_string() });
-    }
+    Proc { root, fds, cwd: "/".to_string() }
 }
 
-/// Run `f` with the process state, or -ENOSYS before `init`.
+/// Run `f` with the running task's files.
 pub fn with<T>(f: impl FnOnce(&mut Proc) -> T) -> T {
-    unsafe {
-        match PROC.as_mut() {
-            Some(p) => f(p),
-            None => panic!("proc::with before proc::init"),
-        }
+    // SAFETY: single CPU; the pointer is the running task's boxed files.
+    match unsafe { PROC.as_mut() } {
+        Some(p) => f(p),
+        None => panic!("proc::with before /init"),
     }
 }
 

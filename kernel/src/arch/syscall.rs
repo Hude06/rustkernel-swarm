@@ -36,16 +36,59 @@ const RFLAGS_IF: u64 = 1 << 9;
 ///   STAR[31:16] = kernel CS (the sysenter CS; unused here).
 const STAR_VALUE: u64 = ((USER_CS as u64) << 48) | (((USER_DS as u64) - 8) << 32) | (KERNEL_CS as u64);
 
+/// The top of the running task's kernel stack: `syscall_entry` switches to
+/// it (the `syscall` instruction does not change RSP), and the scheduler
+/// updates it, together with TSS.rsp0, on every switch.
+#[no_mangle]
+static mut KSTACK_TOP: usize = 0;
+/// The user RSP, parked for the two instructions between entry and the push.
+#[no_mangle]
+static mut USER_RSP_SCRATCH: usize = 0;
+
+/// The user registers a `syscall` saved at the top of the task's kernel
+/// stack, lowest address first. `fork` copies it, `execve` rewrites it, and
+/// signal delivery will edit it; whatever it holds when the syscall returns is
+/// what user mode resumes with (`rax` is overwritten by the return value).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct UserFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub r10: u64,
+    pub r8: u64,
+    pub r9: u64,
+    /// User RFLAGS (restored by sysret from r11).
+    pub rflags: u64,
+    /// User RIP (restored by sysret from rcx).
+    pub rip: u64,
+    /// The syscall number on entry; the return value on exit.
+    pub rax: u64,
+    pub rsp: u64,
+}
+
+pub const USER_FRAME_SIZE: usize = core::mem::size_of::<UserFrame>();
+const _: () = assert!(USER_FRAME_SIZE == 16 * 8);
+
 global_asm!(
     r#"
     .section .text
     .global syscall_entry
     .type syscall_entry, @function
 syscall_entry:
-    /* The CPU has already: RIP<-RCX, RFLAGS<-R11 & ~FMASK, RSP<-TSS.RSP0,
-       CS/SS<-STAR. RCX holds the user RIP, R11 the user RFLAGS. Build a
-       uniform frame, call dispatch, restore, and sysret. The six argument
-       registers are pushed so they form a contiguous Args block (a0 lowest). */
+    /* The CPU has already: RIP<-RCX, RFLAGS<-R11 & ~FMASK (IF off),
+       CS/SS<-STAR. RSP is still the user's: switch to the task's kernel stack
+       and build a UserFrame (see the struct). The six argument registers are
+       pushed so they form a contiguous Args block (a0 lowest). */
+    mov [rip + USER_RSP_SCRATCH], rsp
+    mov rsp, [rip + KSTACK_TOP]
+    push qword ptr [rip + USER_RSP_SCRATCH]  /* user RSP          */
     push rax            /* nr                                */
     push rcx            /* user RIP                          */
     push r11            /* user RFLAGS                       */
@@ -62,11 +105,14 @@ syscall_entry:
     push r14
     push r15
     /* offsets from rsp: r15+0 r14+8 r13+16 r12+24 rbx+32 rbp+40,
-       a0+48 a1+56 a2+64 a3+72 a4+80 a5+88, rflags+96 rip+104 nr+112 */
+       a0+48 a1+56 a2+64 a3+72 a4+80 a5+88, rflags+96 rip+104 nr+112 rsp+120 */
     mov rdi, [rsp + 112]   /* nr   */
     lea rsi, [rsp + 48]    /* Args */
     call {dispatch}
     mov [rsp + 112], rax   /* return value over the saved nr */
+    .global syscall_exit
+syscall_exit:
+    /* Also where a new task (fork child, /init) starts: RSP at its UserFrame. */
     pop r15
     pop r14
     pop r13
@@ -85,10 +131,120 @@ syscall_entry:
     pop r11            /* user RFLAGS */
     pop rcx            /* user RIP    */
     pop rax            /* return value */
+    pop rsp            /* user RSP    */
     sysretq
+
+    /* context_switch(save: *mut usize, next_rsp: usize): save the callee-saved
+       registers on this kernel stack, park RSP in *save, load next_rsp and
+       resume whatever that stack was doing (another context_switch, or
+       syscall_exit for a task that never ran). */
+    .global context_switch
+    .type context_switch, @function
+context_switch:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [rdi], rsp
+    mov rsp, rsi
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
     "#,
     dispatch = sym crate::syscall::table::dispatch,
 );
+
+extern "C" {
+    static syscall_exit: u8;
+    fn context_switch(save: *mut usize, next_rsp: usize);
+}
+
+/// Point `syscall_entry` and the TSS at a task's kernel stack top.
+pub fn set_kernel_stack(top: usize) {
+    // SAFETY: single CPU, interrupts off in the kernel; plain stores.
+    unsafe { KSTACK_TOP = top };
+    super::gdt::set_rsp0(top as u64);
+}
+
+/// The running task's saved user registers (the top of its kernel stack).
+/// Only meaningful inside a syscall.
+pub fn user_frame() -> &'static mut UserFrame {
+    // SAFETY: KSTACK_TOP is the running task's stack top and syscall_entry put
+    // a UserFrame right below it; nothing else aliases it during the syscall.
+    unsafe { &mut *((KSTACK_TOP - USER_FRAME_SIZE) as *mut UserFrame) }
+}
+
+/// Lay out a never-run task's kernel stack so that switching to it returns
+/// to user mode with `frame`: the frame at the top, below it the address of
+/// `syscall_exit` and six zeroed callee-saved slots for `context_switch` to
+/// pop. Returns the RSP to switch to. `top` must be 16-byte aligned.
+pub fn prepare_stack(top: usize, frame: &UserFrame) -> usize {
+    let f = top - USER_FRAME_SIZE;
+    let ret = f - 8;
+    let rsp = ret - 6 * 8;
+    // SAFETY: the caller owns [top - 4096, top) of a fresh kernel stack.
+    unsafe {
+        core::ptr::write(f as *mut UserFrame, *frame);
+        core::ptr::write(ret as *mut u64, &raw const syscall_exit as u64);
+        core::ptr::write_bytes(rsp as *mut u8, 0, 6 * 8);
+    }
+    rsp
+}
+
+/// Switch kernel stacks: save this context's RSP into `*save` and resume `next`.
+///
+/// # Safety
+/// `next` must be an RSP saved by `context_switch` or made by `prepare_stack`,
+/// on a stack that is still alive.
+pub unsafe fn switch(save: *mut usize, next: usize) {
+    context_switch(save, next)
+}
+
+/// IA32_FS_BASE: the user TLS base.
+const IA32_FS_BASE: u32 = 0xc000_0100;
+
+pub fn read_fs_base() -> u64 {
+    rdmsr(IA32_FS_BASE)
+}
+
+pub fn write_fs_base(v: u64) {
+    wrmsr(IA32_FS_BASE, v)
+}
+
+/// The 512-byte FXSAVE area holding a task's x87/SSE state.
+#[repr(C, align(16))]
+#[derive(Clone)]
+pub struct FpuState(pub [u8; 512]);
+
+impl FpuState {
+    /// The power-on state: x87 initialised, MXCSR 0x1f80 (all exceptions masked).
+    pub fn initial() -> FpuState {
+        let mut s = FpuState([0; 512]);
+        // FCW 0x037f, MXCSR 0x1f80 (offset 24), MXCSR_MASK left 0.
+        s.0[0] = 0x7f;
+        s.0[1] = 0x03;
+        s.0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        s
+    }
+
+    /// Save the CPU's current x87/SSE registers here.
+    pub fn save(&mut self) {
+        // SAFETY: a 16-byte-aligned 512-byte area; CR4.OSFXSR is set at boot.
+        unsafe { asm!("fxsave64 [{}]", in(reg) self.0.as_mut_ptr(), options(nostack, preserves_flags)) };
+    }
+
+    /// Load the x87/SSE registers from here.
+    pub fn restore(&self) {
+        // SAFETY: as in `save`; the area holds a valid FXSAVE image.
+        unsafe { asm!("fxrstor64 [{}]", in(reg) self.0.as_ptr(), options(nostack, preserves_flags)) };
+    }
+}
 
 extern "C" {
     /// The `syscall` entry stub (address goes into IA32_LSTAR).

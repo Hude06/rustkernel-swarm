@@ -357,12 +357,40 @@ pub struct OpenFile {
     pub dir_off: usize,
     /// Set for the two ends of a pipe.
     pub pipe: Option<Rc<RefCell<Pipe>>>,
+    /// This fd's share of its pipe end: the pipe counts readers and writers
+    /// by how many of these are alive, so dup, fork, close and exit keep the
+    /// counts right without bookkeeping.
+    pipe_end: Option<Rc<()>>,
 }
 
-/// One end of a pipe: the byte buffer plus how many fds still read it.
+/// Linux's default pipe capacity.
+pub const PIPE_CAPACITY: usize = 65536;
+
+/// A pipe: the byte buffer plus weak handles counting each end's fds.
 pub struct Pipe {
     pub buf: Vec<u8>,
-    pub readers: usize,
+    read_end: alloc::rc::Weak<()>,
+    write_end: alloc::rc::Weak<()>,
+}
+
+impl Pipe {
+    /// A fresh pipe and its two ends (read, write), each with one fd's share.
+    pub fn new_pair(flags: u32) -> (OpenFile, OpenFile) {
+        let r = Rc::new(());
+        let w = Rc::new(());
+        let pipe = Rc::new(RefCell::new(Pipe { buf: Vec::new(), read_end: Rc::downgrade(&r), write_end: Rc::downgrade(&w) }));
+        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r) };
+        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w) };
+        (rf, wf)
+    }
+    /// Fds open on the read end.
+    pub fn readers(&self) -> usize {
+        self.read_end.strong_count()
+    }
+    /// Fds open on the write end.
+    pub fn writers(&self) -> usize {
+        self.write_end.strong_count()
+    }
 }
 
 impl OpenFile {
@@ -374,21 +402,12 @@ impl OpenFile {
             flags: self.flags,
             dir_off: self.dir_off,
             pipe: self.pipe.clone(),
+            pipe_end: self.pipe_end.clone(),
         }
     }
 
     pub fn new(inode: InodeRef, flags: u32) -> Self {
-        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None }
-    }
-
-    /// The read end of a fresh pipe.
-    pub fn pipe_read(pipe: Rc<RefCell<Pipe>>, flags: u32) -> Self {
-        OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & O_NONBLOCK), dir_off: 0, pipe: Some(pipe) }
-    }
-
-    /// The write end of a fresh pipe.
-    pub fn pipe_write(pipe: Rc<RefCell<Pipe>>, flags: u32) -> Self {
-        OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & O_NONBLOCK), dir_off: 0, pipe: Some(pipe) }
+        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None }
     }
 
     fn writable(&self) -> bool {
@@ -431,18 +450,29 @@ impl ReadFile for OpenFile {
         if !self.readable() {
             return Err(EBADF);
         }
-        if let Some(p) = &self.pipe {
-            let mut pr = p.borrow_mut();
-            if pr.buf.is_empty() {
-                if pr.readers == 0 {
-                    return Ok(0); // write end closed: EOF
-                }
-                return if self.flags & O_NONBLOCK != 0 { Err(EAGAIN) } else { Ok(0) };
+        if let Some(p) = self.pipe.clone() {
+            if buf.is_empty() {
+                return Ok(0);
             }
-            let n = core::cmp::min(buf.len(), pr.buf.len());
-            buf[..n].copy_from_slice(&pr.buf[..n]);
-            pr.buf.drain(..n);
-            return Ok(n);
+            loop {
+                {
+                    let mut pr = p.borrow_mut();
+                    if !pr.buf.is_empty() {
+                        let n = core::cmp::min(buf.len(), pr.buf.len());
+                        buf[..n].copy_from_slice(&pr.buf[..n]);
+                        pr.buf.drain(..n);
+                        return Ok(n);
+                    }
+                    if pr.writers() == 0 {
+                        return Ok(0); // every write end closed: EOF
+                    }
+                    if self.flags & O_NONBLOCK != 0 {
+                        return Err(EAGAIN);
+                    }
+                }
+                // Empty with writers left: let them run.
+                crate::task::yield_now();
+            }
         }
         let kind = self.inode.borrow().kind;
         if matches!(kind, InodeKind::Dir) {
@@ -469,13 +499,28 @@ impl WriteFile for OpenFile {
         if !self.writable() {
             return Err(EBADF);
         }
-        if let Some(p) = &self.pipe {
-            let mut pr = p.borrow_mut();
-            if pr.readers == 0 {
-                return Err(EPIPE);
+        if let Some(p) = self.pipe.clone() {
+            let mut done = 0;
+            loop {
+                {
+                    let mut pr = p.borrow_mut();
+                    if pr.readers() == 0 {
+                        return if done > 0 { Ok(done) } else { Err(EPIPE) };
+                    }
+                    let room = PIPE_CAPACITY.saturating_sub(pr.buf.len());
+                    let n = room.min(buf.len() - done);
+                    pr.buf.extend_from_slice(&buf[done..done + n]);
+                    done += n;
+                    if done == buf.len() {
+                        return Ok(done);
+                    }
+                    if self.flags & O_NONBLOCK != 0 {
+                        return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                    }
+                }
+                // Full with readers left: let them drain it.
+                crate::task::yield_now();
             }
-            pr.buf.extend_from_slice(buf);
-            return Ok(buf.len());
         }
         let kind = self.inode.borrow().kind;
         match kind {
@@ -569,6 +614,11 @@ impl FdTable {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// The table a fork child gets: every fd duplicated.
+    pub fn fork_clone(&self) -> FdTable {
+        FdTable { entries: self.entries.iter().map(|(fd, of)| (*fd, of.clone_of())).collect() }
     }
 }
 

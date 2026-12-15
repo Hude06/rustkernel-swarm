@@ -228,6 +228,22 @@ extern "C" fn exception(f: &mut Frame) {
         BREAKPOINTS.fetch_add(1, Ordering::SeqCst);
         return; // RIP already points past the int3
     }
+    // Demand paging: a fault inside a VMA fills the page and retries.
+    if f.vector == 14 && crate::mm::vma::handle_page_fault(cr2() as usize, f.error) {
+        return;
+    }
+    // A fault in user mode kills the task with the matching signal, as Linux
+    // does when no handler is installed (SIGSEGV, SIGILL, SIGFPE, SIGBUS).
+    if f.cs & 3 == 3 {
+        let sig = match f.vector {
+            0 | 16 | 19 => 8, // SIGFPE
+            6 => 4,           // SIGILL
+            17 => 7,          // SIGBUS
+            3 | 1 => 5,       // SIGTRAP
+            _ => 11,          // SIGSEGV
+        };
+        crate::task::exit_current(sig);
+    }
     // Compact raw report: vec rip cs ss rsp cr2.
     crate::serial::write_bytes(b"EXC ");
     let mut vals = [f.vector, f.rip, f.cs, f.ss, f.rsp, cr2()];

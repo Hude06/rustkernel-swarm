@@ -19,7 +19,8 @@ pub fn call(args: &Args) -> isize {
     }
     proc::with(|p| -> Result<isize, isize> {
         let u = proc::fd_of(p, old)?;
-        let of = p.fds.get(u).unwrap().clone_of();
+        let mut of = p.fds.get(u).unwrap().clone_of();
+        of.flags &= !crate::fs::vfs::O_CLOEXEC; // FD_CLOEXEC is per fd: a dup starts without it
         let nu = proc::fd_of(p, new).unwrap_or(new as u32);
         p.fds.close(nu);
         p.fds.insert_at(nu, of);

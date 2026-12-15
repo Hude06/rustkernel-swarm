@@ -46,13 +46,14 @@ fn page_offset(v: usize) -> usize {
     v & (FRAME_SIZE - 1)
 }
 
+// Tables are addressed by physical address and reached through the direct map.
 #[inline]
 unsafe fn read(table: usize, index: usize) -> u64 {
-    ptr::read_volatile((table + index * 8) as *const u64)
+    ptr::read_volatile((super::phys_to_virt(table) + index * 8) as *const u64)
 }
 #[inline]
 unsafe fn write(table: usize, index: usize, value: u64) {
-    ptr::write_volatile((table + index * 8) as *mut u64, value);
+    ptr::write_volatile((super::phys_to_virt(table) + index * 8) as *mut u64, value);
     // Make the write visible to the MMU before anything reads the table again.
     core::arch::asm!("mfence", options(nomem, nostack, preserves_flags));
 }
@@ -130,14 +131,20 @@ impl AddressSpace {
     pub fn new_user() -> Result<AddressSpace, MapError> {
         let pml4 = alloc_frame().ok_or(MapError::OutOfFrames)?;
         let pdpt = alloc_frame().ok_or(MapError::OutOfFrames)?;
+        let pd = alloc_frame().ok_or(MapError::OutOfFrames)?;
         unsafe {
             zero_table(pml4.addr());
             zero_table(pdpt.addr());
+            zero_table(pd.addr());
+            // Low half: only the first 2 MiB (the kernel image at 1 MiB, its
+            // statics and boot stack), supervisor-only, so the rest of the user
+            // half is free for user mappings and nothing there aliases kernel
+            // memory.
             write(pml4.addr(), 0, ent(pdpt.addr(), PRESENT | WRITE));
-            // Copy the kernel's PDPT (boot_pml4[0]) into the new PDPT, so the
-            // identity-mapped kernel half is reachable through fresh tables.
-            let boot_pdpt = (read(boot_pml4().addr(), 0) & ADDR_MASK) as usize;
-            clone_table(boot_pdpt, pdpt.addr(), 3);
+            write(pdpt.addr(), 0, ent(pd.addr(), PRESENT | WRITE));
+            write(pd.addr(), 0, PRESENT | WRITE | PSE);
+            // High half: share the kernel's direct map of physical memory.
+            write(pml4.addr(), 256, read(boot_pml4().addr(), 256));
         }
         Ok(AddressSpace { pml4, owned: true })
     }
@@ -251,7 +258,11 @@ impl AddressSpace {
         if !self.owned {
             return;
         }
-        unsafe { free_tables(self.pml4.addr(), 4) };
+        unsafe {
+            // Slot 256 is the shared direct map: only the user half is ours.
+            write(self.pml4.addr(), 256, 0);
+            free_tables(self.pml4.addr(), 4)
+        };
         dealloc_frame(self.pml4);
         self.owned = false;
     }
