@@ -1,13 +1,17 @@
 //! exec: the ELF64 loader and the initial user stack.
 //!
-//! `load` takes a static, non-PIE ELF64 executable (the bytes of a file from
-//! the root file system) and maps it into a fresh user address space: every
-//! `PT_LOAD` segment at its virtual address, permissions from `p_flags`, the
-//! part past `p_filesz` (bss) zeroed. It then builds the initial stack Linux
-//! builds -- `argc`, `argv`, `envp`, `auxv` -- 16-byte aligned, with
-//! `AT_PAGESZ`, `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`, `AT_RANDOM`
-//! (16 bytes) and `AT_NULL`. `unsafe` stays here and in `mm`; callers get a
-//! safe `Loaded { entry, rsp }`.
+//! `load` takes an ELF64 executable (the bytes of a file from the root file
+//! system) and maps it into a fresh user address space: every `PT_LOAD`
+//! segment at its virtual address, permissions from `p_flags`, the part past
+//! `p_filesz` (bss) zeroed. Static non-PIE binaries (`ET_EXEC`) load at their
+//! link addresses; `ET_DYN` binaries (PIE executables) load at `PIE_BASE`.
+//! When the binary has a `PT_INTERP` segment, `interp` carries the bytes of
+//! the dynamic loader; it is mapped at `INTERP_BASE` and control goes to its
+//! entry point, with `AT_BASE` telling it where it lives. The initial stack
+//! is built as Linux builds it -- `argc`, `argv`, `envp`, `auxv` -- 16-byte
+//! aligned, with `AT_PAGESZ`, `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`,
+//! `AT_RANDOM` (16 bytes), `AT_BASE` and `AT_NULL`. `unsafe` stays here and
+//! in `mm`; callers get a safe `Loaded { entry, rsp }`.
 
 extern crate alloc;
 
@@ -20,8 +24,10 @@ use crate::mm::vma::{VmaSpace, PROT_EXEC, PROT_READ, PROT_WRITE};
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 0x3e;
 const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 
@@ -31,6 +37,7 @@ const AT_PHDR: u64 = 3;
 const AT_PHENT: u64 = 4;
 const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
+const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
 const AT_RANDOM: u64 = 25;
 const AT_HWCAP: u64 = 16;
@@ -43,11 +50,17 @@ const AT_SECURE: u64 = 23;
 const AT_EXECFN: u64 = 31;
 const AT_PLATFORM: u64 = 15;
 
-/// Where the initial stack lives: high, far from the non-PIE load addresses
-/// (0x40_0000) and from the mmap area below it.
+/// Where the initial stack lives: high, far from the load addresses and from
+/// the mmap area below it.
 pub const STACK_TOP: usize = 0x0000_7fff_f000_0000;
 /// How far the stack may grow (Linux's default RLIMIT_STACK).
 pub const STACK_SIZE: usize = 8 << 20;
+/// Base address for a PIE (`ET_DYN`) main program: far below the mmap area
+/// and the stack, like Linux's randomized PIE base (we use a fixed one).
+pub const PIE_BASE: usize = 0x0000_5555_5555_4000;
+/// Base address for the dynamic loader (`ld.so`): high, below the mmap area,
+/// where Linux maps it.
+pub const INTERP_BASE: usize = 0x0000_7f00_0000_0000;
 
 /// Why `load` refused an executable.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,7 +69,7 @@ pub enum LoadError {
     BadMagic,
     /// Not ELFCLASS64.
     BadClass,
-    /// Not ET_EXEC (a static, non-PIE executable).
+    /// Not ET_EXEC or ET_DYN.
     NotExec,
     /// Not x86-64.
     BadMachine,
@@ -70,7 +83,8 @@ pub enum LoadError {
 
 /// Where a loaded program starts running.
 pub struct Loaded {
-    /// The ELF entry point (RIP to jump to).
+    /// The entry point to jump to: the interpreter's, for a dynamic binary,
+    /// else the ELF entry point.
     pub entry: usize,
     /// The initial RSP: points at `argc`, 16-byte aligned.
     pub rsp: usize,
@@ -93,32 +107,41 @@ pub fn is_elf(data: &[u8]) -> bool {
     data.len() >= 4 && data[..4] == ELF_MAGIC
 }
 
-/// Load `data` (a static, non-PIE ELF64) into `vm` (a fresh space) and build
-/// the initial stack: `argv`, `envp` and the auxiliary vector, as Linux's
-/// `create_elf_tables` lays them out. Every segment and the stack become VMAs,
-/// so `fork` can copy them and the stack grows on demand.
-pub fn load(vm: &mut VmaSpace, data: &[u8], argv: &[&[u8]], envp: &[&[u8]], execfn: &[u8]) -> Result<Loaded, LoadError> {
-    if data.len() < 64 || data[..4] != ELF_MAGIC {
-        return Err(LoadError::BadMagic);
+/// The `PT_INTERP` path of `data`, or `None` for a static binary.
+pub fn interp_path(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 64 || data[..4] != ELF_MAGIC || data[4] != ELFCLASS64 {
+        return None;
     }
-    if data[4] != ELFCLASS64 {
-        return Err(LoadError::BadClass);
+    let e_phoff = u64_at(data, 32)? as usize;
+    let e_phentsize = u16_at(data, 54)? as usize;
+    let e_phnum = u16_at(data, 56)? as usize;
+    if e_phnum == 0 || e_phentsize < 56 || e_phoff.checked_add(e_phnum * e_phentsize).map_or(true, |e| e > data.len()) {
+        return None;
     }
-    if u16_at(data, 16).ok_or(LoadError::NotExec)? != ET_EXEC {
-        return Err(LoadError::NotExec);
+    for i in 0..e_phnum {
+        let ph = e_phoff + i * e_phentsize;
+        if u32_at(data, ph)? != PT_INTERP {
+            continue;
+        }
+        let p_offset = u64_at(data, ph + 8)? as usize;
+        let p_filesz = u64_at(data, ph + 32)? as usize;
+        let seg = data.get(p_offset..p_offset + p_filesz)?;
+        let end = seg.iter().position(|&b| b == 0).unwrap_or(seg.len());
+        return Some(seg[..end].to_vec());
     }
-    if u16_at(data, 18).ok_or(LoadError::BadMachine)? != EM_X86_64 {
-        return Err(LoadError::BadMachine);
-    }
+    None
+}
+
+/// Map every `PT_LOAD` segment of `data` at `base` (0 for ET_EXEC, the base
+/// for ET_DYN). Returns the page-aligned absolute end of the highest segment
+/// and the virtual address of the program header table.
+fn map_segments(vm: &mut VmaSpace, data: &[u8], base: usize) -> Result<(usize, usize), LoadError> {
     let e_phoff = u64_at(data, 32).ok_or(LoadError::BadPhdr)? as usize;
     let e_phentsize = u16_at(data, 54).ok_or(LoadError::BadPhdr)? as usize;
     let e_phnum = u16_at(data, 56).ok_or(LoadError::BadPhdr)? as usize;
-    let entry = u64_at(data, 24).ok_or(LoadError::BadPhdr)? as usize;
     if e_phnum == 0 || e_phentsize < 56 || e_phoff.checked_add(e_phnum * e_phentsize).map_or(true, |e| e > data.len()) {
         return Err(LoadError::BadPhdr);
     }
-
-    // Map every PT_LOAD segment.
     let mut phdr_va = 0usize;
     let mut image_end = 0usize;
     for i in 0..e_phnum {
@@ -129,7 +152,7 @@ pub fn load(vm: &mut VmaSpace, data: &[u8], argv: &[&[u8]], envp: &[&[u8]], exec
         }
         let p_flags = u32_at(data, ph + 4).ok_or(LoadError::BadPhdr)?;
         let p_offset = u64_at(data, ph + 8).ok_or(LoadError::BadPhdr)? as usize;
-        let p_vaddr = u64_at(data, ph + 16).ok_or(LoadError::BadPhdr)? as usize;
+        let p_vaddr = base + u64_at(data, ph + 16).ok_or(LoadError::BadPhdr)? as usize;
         let p_filesz = u64_at(data, ph + 32).ok_or(LoadError::BadPhdr)? as usize;
         let p_memsz = u64_at(data, ph + 40).ok_or(LoadError::BadPhdr)? as usize;
         if p_offset.checked_add(p_filesz).map_or(true, |e| e > data.len()) || p_memsz < p_filesz {
@@ -162,6 +185,57 @@ pub fn load(vm: &mut VmaSpace, data: &[u8], argv: &[&[u8]], envp: &[&[u8]], exec
             return Err(LoadError::OutOfMemory);
         }
     }
+    Ok((image_end, phdr_va))
+}
+
+/// Load `data` (an ELF64, static or dynamic) into `vm` (a fresh space) and
+/// build the initial stack: `argv`, `envp` and the auxiliary vector, as
+/// Linux's `create_elf_tables` lays them out. `interp` is the dynamic
+/// loader's bytes when `data` has a `PT_INTERP` segment. Every segment and
+/// the stack become VMAs, so `fork` can copy them and the stack grows on
+/// demand. Returns the entry point to run (the interpreter's, for a dynamic
+/// binary) and the stack pointer.
+pub fn load(vm: &mut VmaSpace, data: &[u8], interp: Option<&[u8]>, argv: &[&[u8]], envp: &[&[u8]], execfn: &[u8]) -> Result<Loaded, LoadError> {
+    if data.len() < 64 || data[..4] != ELF_MAGIC {
+        return Err(LoadError::BadMagic);
+    }
+    if data[4] != ELFCLASS64 {
+        return Err(LoadError::BadClass);
+    }
+    let e_type = u16_at(data, 16).ok_or(LoadError::NotExec)?;
+    if e_type != ET_EXEC && e_type != ET_DYN {
+        return Err(LoadError::NotExec);
+    }
+    if u16_at(data, 18).ok_or(LoadError::BadMachine)? != EM_X86_64 {
+        return Err(LoadError::BadMachine);
+    }
+    let e_entry = u64_at(data, 24).ok_or(LoadError::BadPhdr)? as usize;
+    let base = if e_type == ET_DYN { PIE_BASE } else { 0 };
+    let (mut image_end, phdr_va) = map_segments(vm, data, base)?;
+
+    // The dynamic loader, if any: map it at INTERP_BASE and run its entry.
+    // AT_ENTRY always names the main program's entry; the loader jumps there.
+    let main_entry = base + e_entry;
+    let (entry, at_base) = match interp {
+        Some(idata) => {
+            if idata.len() < 64 || idata[..4] != ELF_MAGIC || idata[4] != ELFCLASS64 {
+                return Err(LoadError::BadClass);
+            }
+            let ity = u16_at(idata, 16).ok_or(LoadError::NotExec)?;
+            if ity != ET_EXEC && ity != ET_DYN {
+                return Err(LoadError::NotExec);
+            }
+            if u16_at(idata, 18).ok_or(LoadError::BadMachine)? != EM_X86_64 {
+                return Err(LoadError::BadMachine);
+            }
+            let ientry = u64_at(idata, 24).ok_or(LoadError::BadPhdr)? as usize;
+            let (iend, _) = map_segments(vm, idata, INTERP_BASE)?;
+            image_end = image_end.max(iend);
+            (INTERP_BASE + ientry, Some(INTERP_BASE))
+        }
+        None => (main_entry, None),
+    };
+
     // The stack VMA: STACK_SIZE below STACK_TOP, filled on demand.
     vm.map_anonymous(STACK_TOP - STACK_SIZE, STACK_SIZE, PROT_READ | PROT_WRITE).map_err(|_| LoadError::OutOfMemory)?;
 
@@ -209,24 +283,26 @@ pub fn load(vm: &mut VmaSpace, data: &[u8], argv: &[&[u8]], envp: &[&[u8]], exec
         return Err(LoadError::OutOfMemory);
     }
 
-    let auxv: [(u64, u64); 16] = [
-        (AT_PHDR, phdr_va as u64),
-        (AT_PHENT, e_phentsize as u64),
-        (AT_PHNUM, e_phnum as u64),
-        (AT_PAGESZ, FRAME_SIZE as u64),
-        (AT_ENTRY, entry as u64),
-        (AT_HWCAP, 0x178b_fbff),
-        (AT_CLKTCK, 100),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
-        (AT_SECURE, 0),
-        (AT_RANDOM, random_at as u64),
-        (AT_EXECFN, execfn_at as u64),
-        (AT_PLATFORM, platform_at as u64),
-        (AT_NULL, 0),
-    ];
+    let mut auxv: Vec<(u64, u64)> = Vec::with_capacity(17);
+    auxv.push((AT_PHDR, phdr_va as u64));
+    auxv.push((AT_PHENT, u16_at(data, 54).unwrap_or(56) as u64));
+    auxv.push((AT_PHNUM, u16_at(data, 56).unwrap_or(0) as u64));
+    auxv.push((AT_PAGESZ, FRAME_SIZE as u64));
+    if let Some(b) = at_base {
+        auxv.push((AT_BASE, b as u64));
+    }
+    auxv.push((AT_ENTRY, main_entry as u64));
+    auxv.push((AT_HWCAP, 0x178b_fbff));
+    auxv.push((AT_CLKTCK, 100));
+    auxv.push((AT_UID, 0));
+    auxv.push((AT_EUID, 0));
+    auxv.push((AT_GID, 0));
+    auxv.push((AT_EGID, 0));
+    auxv.push((AT_SECURE, 0));
+    auxv.push((AT_RANDOM, random_at as u64));
+    auxv.push((AT_EXECFN, execfn_at as u64));
+    auxv.push((AT_PLATFORM, platform_at as u64));
+    auxv.push((AT_NULL, 0));
     // argc, argv..., NULL, envp..., NULL, auxv pairs.
     let words = 1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2;
     sp -= words * 8;
@@ -243,9 +319,9 @@ pub fn load(vm: &mut VmaSpace, data: &[u8], argv: &[&[u8]], envp: &[&[u8]], exec
         put(*e as u64);
     }
     put(0);
-    for (t, v) in auxv {
-        put(t);
-        put(v);
+    for (t, v) in &auxv {
+        put(*t);
+        put(*v);
     }
     if !vm.write_bytes(rsp, &tbl) {
         return Err(LoadError::OutOfMemory);
@@ -270,7 +346,7 @@ pub fn selftest(root: &crate::fs::Node) -> usize {
             return pass;
         }
     };
-    let loaded = match load(&mut aspace, data, &[b"/init"], &[], b"/init") {
+    let loaded = match load(&mut aspace, data, None, &[b"/init"], &[], b"/init") {
         Ok(l) => l,
         Err(e) => {
             println!("rustkernel: exec: load failed: {e:?}");
