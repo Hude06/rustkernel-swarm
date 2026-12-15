@@ -52,6 +52,18 @@ pub enum CharDev {
     Raw(u32, u32),
 }
 
+impl CharDev {
+    /// The (major, minor) numbers Linux reports in st_rdev.
+    pub fn dev(&self) -> (u32, u32) {
+        match self {
+            CharDev::Console => (5, 1),
+            CharDev::Null => (1, 3),
+            CharDev::Zero => (1, 5),
+            CharDev::Raw(a, b) => (*a, *b),
+        }
+    }
+}
+
 /// What an inode is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InodeKind {
@@ -76,6 +88,10 @@ pub struct Inode {
     /// Extended attributes: (name, value) pairs in insertion order, the way
     /// simple_xattr lists them on tmpfs.
     pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Hard-link count (files only; directory nlink is computed as 2+subdirs).
+    pub nlink: usize,
+    /// Truncate-to size override; None means the size is `data.len()`.
+    pub size: Option<usize>,
 }
 
 pub type InodeRef = Rc<RefCell<Inode>>;
@@ -89,6 +105,8 @@ pub fn inode(kind: InodeKind, mode: u32) -> InodeRef {
         data: Vec::new(),
         children: BTreeMap::new(),
         xattrs: Vec::new(),
+        nlink: 1,
+        size: None,
     }))
 }
 
@@ -419,6 +437,47 @@ pub fn unlink(root: &InodeRef, path: &str) -> Result<(), isize> {
         return Err(EISDIR);
     }
     parent.borrow_mut().children.remove(&name);
+    let mut c = child.borrow_mut();
+    if c.nlink > 1 {
+        c.nlink -= 1;
+    }
+    Ok(())
+}
+
+/// Hard-link `oldpath` onto `newpath`. With `follow`, a final symlink in
+/// `oldpath` is followed (linkat's AT_SYMLINK_FOLLOW); otherwise the link is
+/// made to the symlink inode itself, as plain link() does. Fails EEXIST if
+/// `newpath` exists, ENOENT/ENOTDIR if the parents are missing.
+pub fn link_at(root: &InodeRef, oldpath: &str, newpath: &str, follow: bool) -> Result<(), isize> {
+    let old_name = components(oldpath).last().ok_or(ENOENT)?.to_string();
+    let old_parent = parent_of(root, oldpath).ok_or(ENOENT)?;
+    if !matches!(old_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let target = old_parent
+        .borrow()
+        .children
+        .get(&old_name)
+        .cloned()
+        .ok_or(ENOENT)?;
+    let new_name = components(newpath).last().ok_or(ENOENT)?.to_string();
+    let new_parent = parent_of(root, newpath).ok_or(ENOENT)?;
+    if !matches!(new_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    if new_parent.borrow().children.contains_key(&new_name) {
+        return Err(EEXIST);
+    }
+    let inode = if follow {
+        // Resolve oldpath following the final symlink (linkat AT_SYMLINK_FOLLOW):
+        // resolve_noFollow's third arg is nofollow, so pass false to follow.
+        resolve_noFollow(root, oldpath, false)?
+    } else {
+        target
+    };
+    new_parent.borrow_mut().children.insert(new_name, inode.clone());
+    let mut c = inode.borrow_mut();
+    c.nlink += 1;
     Ok(())
 }
 /// Where a `seek` starts from.
