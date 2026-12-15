@@ -1,79 +1,94 @@
 //! splice(2), x86-64 syscall 275. Linux: https://man7.org/linux/man-pages/man2/splice.2.html
 //!
-//! Moves bytes between a pipe and a file descriptor. At least one end must
-//! be a pipe; pipe->file drains the pipe into the file at its offset,
-//! file->pipe fills the pipe from the file at its offset. A missing fd is
-//! EBADF, two files EINVAL.
+//! Moves up to `len` bytes between a pipe and a file (or pipe to pipe). A
+//! NULL offset pointer means "use the current file offset"; a negative one is
+//! -EINVAL. The kernel is single-threaded, so a pipe that would block simply
+//! moves what is available.
 
-use crate::fs::vfs::{O_NONBLOCK, ReadFile, WriteFile};
+use crate::fs::vfs::{ReadFile, WriteFile};
 use crate::syscall::{errno::*, proc, Args};
+use crate::uaccess;
+
+/// Read the offset pointer: NULL -> None (use file offset), else the i64.
+fn off_of(ptr: usize) -> Result<Option<i64>, isize> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let mut v = [0u8; 8];
+    if uaccess::copy_from_user(v.as_mut_ptr(), ptr, 8) != 0 {
+        return Err(EFAULT);
+    }
+    Ok(Some(i64::from_ne_bytes(v)))
+}
 
 pub fn call(args: &Args) -> isize {
-    let fd_in = args.a0 as i64;
-    let fd_out = args.a2 as i64;
-    let len = args.a4 as usize;
+    let fd_in = args.a0 as i32 as i64;
+    let off_in = args.a1;
+    let fd_out = args.a2 as i32 as i64;
+    let off_out = args.a3;
+    let len = args.a4;
+    if len < 0 {
+        return -EINVAL;
+    }
     if len == 0 {
         return 0;
     }
+    let off_in = match off_of(off_in) {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    let off_out = match off_of(off_out) {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
     proc::with(|p| -> Result<isize, isize> {
-        let u_in = proc::fd_of(p, fd_in)?;
-        let u_out = proc::fd_of(p, fd_out)?;
-        let in_pipe = p.fds.get(u_in).unwrap().pipe.clone();
-        let out_pipe = p.fds.get(u_out).unwrap().pipe.clone();
-        if in_pipe.is_none() && out_pipe.is_none() {
+        let iu = match proc::fd_of(p, fd_in) {
+            Ok(u) => u,
+            Err(e) => return Err(e),
+        };
+        let ou = match proc::fd_of(p, fd_out) {
+            Ok(u) => u,
+            Err(e) => return Err(e),
+        };
+        let in_pipe = p.fds.get(iu).unwrap().pipe.is_some();
+        let out_pipe = p.fds.get(ou).unwrap().pipe.is_some();
+        if !in_pipe && !out_pipe {
+            // Neither end is a pipe: Linux requires at least one.
             return Err(EINVAL);
         }
-        let mut src = alloc::vec![0u8; len];
-        let done;
-        if let Some(pipe) = in_pipe.clone() {
-            // pipe -> out: drain up to len bytes.
-            let n = {
-                let mut pr = pipe.borrow_mut();
-                let n = len.min(pr.buf.len());
-                src[..n].copy_from_slice(&pr.buf[..n]);
-                pr.buf.drain(..n);
-                n
-            };
-            if n == 0 {
-                if p.fds.get(u_in).unwrap().flags & O_NONBLOCK != 0 {
-                    return Err(EAGAIN);
+        let mut buf = alloc::vec![0u8; len.min(1 << 20) as usize];
+        let n = {
+            let inf = p.fds.get_mut(iu).unwrap();
+            if !in_pipe {
+                if let Some(o) = off_in {
+                    if o < 0 {
+                        return Err(EINVAL);
+                    }
+                    inf.offset = o as usize;
                 }
-                crate::task::yield_now();
-                // Retry once the writer has produced something.
-                let mut pr = pipe.borrow_mut();
-                let n = len.min(pr.buf.len());
-                if n == 0 {
-                    return Ok(0);
-                }
-                src[..n].copy_from_slice(&pr.buf[..n]);
-                pr.buf.drain(..n);
-                done = n;
-            } else {
-                done = n;
             }
-        } else {
-            // file -> out: read from the file description.
-            let of = p.fds.get_mut(u_in).unwrap();
-            match of.read(&mut src[..len]) {
-                Ok(0) => return Ok(0),
-                Ok(n) => done = n,
+            match inf.read(&mut buf) {
+                Ok(0) => 0,
+                Ok(k) => k,
                 Err(e) => return Err(e),
             }
+        };
+        if n == 0 {
+            return Ok(0);
         }
-        if let Some(pipe) = out_pipe.clone() {
-            let mut pw = pipe.borrow_mut();
-            if pw.readers() == 0 {
-                return Err(EPIPE);
-            }
-            pw.buf.extend_from_slice(&src[..done]);
-        } else {
-            let of = p.fds.get_mut(u_out).unwrap();
-            match of.write(&src[..done]) {
-                Ok(_) => {}
-                Err(e) => return Err(e),
+        let outf = p.fds.get_mut(ou).unwrap();
+        if !out_pipe {
+            if let Some(o) = off_out {
+                if o < 0 {
+                    return Err(EINVAL);
+                }
+                outf.offset = o as usize;
             }
         }
-        Ok(done as isize)
+        match outf.write(&buf[..n]) {
+            Ok(k) => Ok(k as isize),
+            Err(e) => Err(e),
+        }
     })
-    .unwrap_or_else(|e| -e)
+    .unwrap_or_else(|e: isize| -e)
 }

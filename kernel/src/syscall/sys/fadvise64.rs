@@ -1,17 +1,14 @@
-//! fadvise64(2), x86-64 syscall 223. Linux: https://man7.org/linux/man-pages/man2/posix_fadvise.2.html
+//! fadvise64(2), x86-64 syscall 221. Linux: https://man7.org/linux/man-pages/man2/posix_fadvise.2.html
 //!
-//! The reference kernel answers fadvise64 with EFAULT whenever len > 0 and
-//! EINVAL whenever len == 0, regardless of fd, offset or advice (probed).
-//! There is no cache to advise yet; match the observable behaviour.
+//! Advises the kernel about expected file access. There is no page cache to
+//! advise, so a valid fd simply returns 0, as Linux does.
 
-use crate::syscall::errno::*;
-use crate::syscall::Args;
+use crate::syscall::{proc, Args};
 
 pub fn call(args: &Args) -> isize {
-    let len = args.a2 as i64;
-    if len > 0 {
-        -EFAULT
-    } else {
-        -EINVAL
-    }
+    let fd = args.a0 as i32 as i64;
+    proc::with(|p| match proc::fd_of(p, fd) {
+        Ok(_) => 0,
+        Err(e) => -e,
+    })
 }

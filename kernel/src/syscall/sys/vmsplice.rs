@@ -1,88 +1,64 @@
 //! vmsplice(2), x86-64 syscall 278. Linux: https://man7.org/linux/man-pages/man2/vmsplice.2.html
 //!
-//! Copies the iovec segments into a pipe. The fd must be a pipe write end;
-//! a missing one is EBADF, a non-pipe EINVAL. SPLICE_F_GIFT (8) without a
-//! gifted page is EINVAL, like Linux.
+//! Moves data from an iovec array into a pipe. The fd must be a pipe write
+//! end. SPLICE_F_GIFT is accepted and ignored (the kernel copies).
 
-use crate::fs::vfs::O_NONBLOCK;
+use crate::fs::vfs::{ReadFile, WriteFile};
 use crate::syscall::{errno::*, proc, Args};
 use crate::uaccess;
 
-const SPLICE_F_NONBLOCK: u32 = 0x2;
-const SPLICE_F_GIFT: u32 = 0x8;
-
 pub fn call(args: &Args) -> isize {
-    let fd = args.a0 as i64;
-    let iov_ptr = args.a1;
-    let nr = args.a2 as usize;
-    let flags = args.a3 as u32;
-    if flags & !(SPLICE_F_NONBLOCK | SPLICE_F_GIFT | 0x4) != 0 {
-        return -EINVAL;
-    }
-    if flags & SPLICE_F_GIFT != 0 {
-        // No page was mmap'd for this call: nothing is gifted.
-        return -EINVAL;
-    }
-    if nr == 0 || nr > 64 {
-        return -EINVAL;
-    }
-    // Read the iovec array {void *base; size_t len;} x nr.
-    let mut iov: alloc::vec::Vec<alloc::vec::Vec<u8>> = (0..nr).map(|_| alloc::vec::Vec::new()).collect();
-    let mut total = 0usize;
-    for i in 0..nr {
-        let mut base = [0u8; 8];
-        let r = uaccess::copy_from_user(base.as_mut_ptr(), iov_ptr + i * 16, 8);
-        if r != 0 {
-            return r;
+    let fd = args.a0 as i32 as i64;
+    let iov = args.a1;
+    let cnt = args.a2;
+    if iov == 0 || cnt <= 0 || cnt > 1024 {
+        if cnt <= 0 {
+            return -EINVAL;
         }
-        let mut lb = [0u8; 8];
-        let r = uaccess::copy_from_user(lb.as_mut_ptr(), iov_ptr + i * 16 + 8, 8);
-        if r != 0 {
-            return r;
-        }
-        let ptr = u64::from_le_bytes(base) as usize;
-        let len = u64::from_le_bytes(lb) as usize;
-        let mut seg = alloc::vec![0u8; len];
-        if len > 0 {
-            let r = uaccess::copy_from_user(seg.as_mut_ptr(), ptr, len);
-            if r != 0 {
-                return r;
-            }
-        }
-        total += len;
-        iov[i] = seg;
+        return -EFAULT;
     }
     proc::with(|p| -> Result<isize, isize> {
-        let u = proc::fd_of(p, fd)?;
-        let pipe = p.fds.get(u).unwrap().pipe.clone().ok_or(EINVAL)?;
-        let mut done = 0usize;
-        for seg in iov.iter() {
-            loop {
-                let n = {
-                    let mut pw = pipe.borrow_mut();
-                    if pw.readers() == 0 {
-                        return Err(EPIPE);
-                    }
-                    let room = 65536usize.saturating_sub(pw.buf.len());
-                    let n = seg.len().min(room);
-                    pw.buf.extend_from_slice(&seg[..n]);
-                    n
-                };
-                done += n;
-                if n == seg.len() {
-                    break;
-                }
-                if n == 0 {
-                    if p.fds.get(u).unwrap().flags & O_NONBLOCK != 0 {
-                        return if done > 0 { Ok(done as isize) } else { Err(EAGAIN) };
-                    }
-                    crate::task::yield_now();
-                    continue;
-                }
+        let u = match proc::fd_of(p, fd) {
+            Ok(u) => u,
+            Err(e) => return Err(e),
+        };
+        if p.fds.get(u).unwrap().pipe.is_none() {
+            return Err(EINVAL);
+        }
+        // iovec: void *base, size_t len — 16 bytes each.
+        let mut total = 0usize;
+        for i in 0..cnt as usize {
+            let mut iovb = [0u8; 16];
+            if uaccess::copy_from_user(iovb.as_mut_ptr(), iov + i * 16, 16) != 0 {
+                return Err(EFAULT);
+            }
+            let base = usize::from_ne_bytes([iovb[0], iovb[1], iovb[2], iovb[3], iovb[4], iovb[5], iovb[6], iovb[7]]);
+            let len = usize::from_ne_bytes([iovb[8], iovb[9], iovb[10], iovb[11], iovb[12], iovb[13], iovb[14], iovb[15]]);
+            total = total.saturating_add(len);
+        }
+        let mut buf = alloc::vec![0u8; total.min(1 << 20)];
+        let mut off = 0usize;
+        for i in 0..cnt as usize {
+            let mut iovb = [0u8; 16];
+            if uaccess::copy_from_user(iovb.as_mut_ptr(), iov + i * 16, 16) != 0 {
+                return Err(EFAULT);
+            }
+            let base = usize::from_ne_bytes([iovb[0], iovb[1], iovb[2], iovb[3], iovb[4], iovb[5], iovb[6], iovb[7]]);
+            let len = usize::from_ne_bytes([iovb[8], iovb[9], iovb[10], iovb[11], iovb[12], iovb[13], iovb[14], iovb[15]]);
+            let n = len.min(buf.len() - off);
+            if n > 0 && uaccess::copy_from_user(buf[off..off + n].as_mut_ptr(), base, n) != 0 {
+                return Err(EFAULT);
+            }
+            off += n;
+            if off == buf.len() {
+                break;
             }
         }
-        let _ = total;
-        Ok(done as isize)
+        let outf = p.fds.get_mut(u).unwrap();
+        match outf.write(&buf[..off]) {
+            Ok(k) => Ok(k as isize),
+            Err(e) => Err(e),
+        }
     })
-    .unwrap_or_else(|e| -e)
+    .unwrap_or_else(|e: isize| -e)
 }

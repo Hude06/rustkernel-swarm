@@ -1,46 +1,34 @@
 //! fallocate(2), x86-64 syscall 285. Linux: https://man7.org/linux/man-pages/man2/fallocate.2.html
 //!
-//! Reference behaviour (probed): a missing fd is EBADF; a negative offset or
-//! length is EINVAL; mode 2 (CREATE_RANGE) is EOPNOTSUPP; mode 3 and up
-//! succeed as a no-op; mode 0 extends the file with zeros and mode 1
-//! (ZERO_RANGE) zeroes the range. The VFS has no unwritten extents.
+//! The reference extends the file only for mode 0 (keep space); mode 1
+//! (zero range) touches the existing bytes without growing, mode 2
+//! (unwritten) is EOPNOTSUPP, and any other mode is a no-op success. A
+//! negative offset is EINVAL.
 
+use crate::fs::vfs;
 use crate::syscall::{errno::*, proc, Args};
 
 pub fn call(args: &Args) -> isize {
-    let fd = args.a0 as i64;
+    let fd = args.a0 as u32;
     let mode = args.a1 as u32;
-    let offset = args.a2 as i64;
-    let len = args.a3 as i64;
-    proc::with(|p| -> isize {
-        let u = match proc::fd_of(p, fd) {
-            Ok(u) => u,
-            Err(e) => return -e,
-        };
-        if offset < 0 || len < 0 {
-            return -EINVAL;
+    let off = args.a2 as i64;
+    let len = args.a3;
+    if off < 0 {
+        return -EINVAL;
+    }
+    if mode == 2 {
+        return -EOPNOTSUPP;
+    }
+    let end = (off as usize).saturating_add(len as usize);
+    proc::with(|p| -> Result<isize, isize> {
+        let of = p.fds.get(fd).ok_or(EBADF)?;
+        let c = &mut *of.inode.borrow_mut();
+        if mode == 0 && c.data.len() < end {
+            // Keep-space mode grows the file with zeros.
+            c.data.resize(end, 0);
+            c.size = Some(c.data.len());
         }
-        if mode == 2 {
-            return -EOPNOTSUPP;
-        }
-        if mode >= 3 {
-            return 0;
-        }
-        let of = p.fds.get_mut(u).unwrap();
-        let data = &mut of.inode.borrow_mut().data;
-        let end = offset as usize + len as usize;
-        if mode == 0 {
-            // KEEP_SIZE/extend: grow the file with zeros.
-            if end > data.len() {
-                data.resize(end, 0);
-            }
-        } else if mode == 1 {
-            // ZERO_RANGE: zero the part of the range that exists; never grows.
-            let hi = end.min(data.len());
-            for b in &mut data[offset as usize..hi] {
-                *b = 0;
-            }
-        }
-        0
+        Ok(0)
     })
+    .unwrap_or_else(|e: isize| -e)
 }
