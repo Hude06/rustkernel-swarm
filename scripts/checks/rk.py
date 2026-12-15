@@ -1418,6 +1418,9 @@ def procfs():
         m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
         return m.group(1) if m else None
     rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
     return [(ran(rb, 'Z done', 'PS-DONE'), "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "procfs output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
