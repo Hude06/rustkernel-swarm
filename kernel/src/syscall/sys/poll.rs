@@ -1,8 +1,81 @@
 //! poll(2), x86-64 syscall 7. Linux: https://man7.org/linux/man-pages/man2/poll.2.html
-//! Stub: returns -ENOSYS. Its parity item is `poll` (ref/sysfuzz/gen/poll.c, if listed).
+//!
+//! One pass over the fd set: the kernel is single-threaded and never blocks,
+//! so the timeout is not waited on. An invalid fd reports POLLNVAL; a pipe
+//! read end reports POLLIN when it has buffered bytes, a pipe write end always
+//! reports POLLOUT, and other files report the requested input/output events.
+//! The return value is the number of fds whose revents is non-zero.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use alloc::vec;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+use crate::fs::vfs::{O_RDONLY, O_WRONLY};
+use crate::syscall::errno::*;
+use crate::syscall::{proc, Args};
+use crate::uaccess;
+
+const POLLIN: i16 = 0x001;
+const POLLOUT: i16 = 0x004;
+const POLLNVAL: i16 = 0x020;
+const POLLRDNORM: i16 = 0x040;
+const POLLWRNORM: i16 = 0x100;
+
+/// Events reported for one fd, given its open description and requested mask.
+fn events_of(of: &crate::fs::vfs::OpenFile, events: i16) -> i16 {
+    let mut rev: i16 = 0;
+    if let Some(pipe) = &of.pipe {
+        let pb = pipe.borrow();
+        if of.flags & 3 == O_RDONLY {
+            // Pipe read end: readable once bytes are buffered.
+            if !pb.buf.is_empty() {
+                rev |= POLLIN | POLLRDNORM;
+            }
+        } else {
+            // Pipe write end: always writable (the buffer has room).
+            rev |= POLLOUT | POLLWRNORM;
+        }
+    } else {
+        // Regular files and char devices: honour the requested events.
+        if of.flags & 3 != O_WRONLY && events & POLLIN != 0 {
+            rev |= POLLIN | POLLRDNORM;
+        }
+        if of.flags & 3 != O_RDONLY && events & POLLOUT != 0 {
+            rev |= POLLOUT | POLLWRNORM;
+        }
+    }
+    rev
+}
+
+pub fn call(args: &Args) -> isize {
+    let ptr = args.a0;
+    let nfds = args.a1 as usize;
+    if nfds == 0 {
+        return 0;
+    }
+    let mut buf = vec![0u8; nfds * 8];
+    if uaccess::copy_from_user(buf.as_mut_ptr(), ptr, buf.len()) != 0 {
+        return -EFAULT;
+    }
+    let mut count = 0isize;
+    for i in 0..nfds {
+        let off = i * 8;
+        let fd = i32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as i64;
+        let events = i16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+        let revents = match proc::with(|p| proc::fd_of(p, fd)) {
+            Ok(u) => proc::with(|p| {
+                let of = p.fds.get(u).unwrap();
+                events_of(of, events)
+            }),
+            Err(_) => POLLNVAL,
+        };
+        if revents != 0 {
+            count += 1;
+        }
+        let rb = revents.to_ne_bytes();
+        buf[off + 6] = rb[0];
+        buf[off + 7] = rb[1];
+    }
+    if uaccess::copy_to_user(ptr, buf.as_ptr(), buf.len()) != 0 {
+        return -EFAULT;
+    }
+    count
 }
