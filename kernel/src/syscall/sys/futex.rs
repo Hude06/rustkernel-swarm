@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::syscall::errno::{EAGAIN, EINVAL, EFAULT, ENOSYS};
 use crate::syscall::Args;
+use crate::task::State;
 use crate::uaccess;
 
 pub const FUTEX_WAIT: u32 = 0;
@@ -213,12 +214,45 @@ pub fn futex(args: &Args) -> isize {
                 word == val
             };
             if matches {
-                // Queue ourselves, then block until a FUTEX_WAKE unblocks us.
-                // Waiters are identified by tid (a thread, not the tgid).
+                // Queue ourselves, then re-check the word: a FUTEX_WAKE that
+                // landed between the read and the queue would otherwise be a
+                // lost wakeup (the waker drained an empty list). Queue, re-check
+                // and mark Blocked with interrupts off so a waker cannot drain
+                // us in that window; if the word changed, dequeue and report
+                // EAGAIN so glibc retries.
                 let me = crate::task::current_tid();
-                // SAFETY: single-CPU kernel.
-                unsafe { WAITERS.entry(uaddr).or_default().push(me) };
-                crate::task::futex_block();
+                let still;
+                // SAFETY: single-CPU kernel; cli guards the queue/check/Blocked.
+                unsafe {
+                    core::arch::asm!("cli", options(nomem, preserves_flags));
+                    WAITERS.entry(uaddr).or_default().push(me);
+                    let now = read_word(uaddr).unwrap_or(!val);
+                    still = if cmd == FUTEX_WAIT_BITSET {
+                        now == val && (now & val3) != 0
+                    } else {
+                        now == val
+                    };
+                    if still {
+                        crate::task::current().state = State::Blocked;
+                    }
+                    core::arch::asm!("sti", options(nomem, preserves_flags));
+                }
+                if !still {
+                    // SAFETY: single-CPU kernel.
+                    unsafe {
+                        if let Some(list) = WAITERS.get_mut(&uaddr) {
+                            list.retain(|&t| t != me);
+                            if list.is_empty() {
+                                WAITERS.remove(&uaddr);
+                            }
+                        }
+                    }
+                    return -EAGAIN;
+                }
+                // Yield until a FUTEX_WAKE makes us runnable again.
+                while crate::task::current().state == State::Blocked {
+                    crate::task::yield_now();
+                }
                 return 0;
             }
             -EAGAIN

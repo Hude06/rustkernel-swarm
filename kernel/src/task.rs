@@ -308,18 +308,6 @@ pub fn timer_tick() {
     }
 }
 
-/// Block the running task on a futex word until `unblock` makes it runnable.
-/// Returns when woken (the waiter list is managed by the futex code).
-pub fn futex_block() {
-    current().state = State::Blocked;
-    yield_now();
-    // A waker set us Runnable before switching back; if we are still Blocked
-    // (spurious), yield again.
-    while current().state == State::Blocked {
-        yield_now();
-    }
-}
-
 /// Make a blocked task runnable again (FUTEX_WAKE). Waiters are identified by
 /// tid (threads share a tgid, so pid would be ambiguous).
 pub fn futex_unblock(tid: u32) {
