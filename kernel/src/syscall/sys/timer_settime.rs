@@ -16,9 +16,12 @@ pub fn call(args: &Args) -> isize {
         return -EINVAL;
     }
     let mut spec = [0u8; 32];
-    let r = uaccess::copy_from_user(spec.as_mut_ptr(), args.a2, 32);
-    if r != 0 {
-        return r; // -EFAULT
+    if args.a2 != 0 {
+        // A NULL newit skips the copy (Linux treats it as "query only").
+        let r = uaccess::copy_from_user(spec.as_mut_ptr(), args.a2, 32);
+        if r != 0 {
+            return r; // -EFAULT
+        }
     }
     if args.a1 & !1 != 0 {
         return -EINVAL; // only TIMER_ABSTIME (1) is valid
