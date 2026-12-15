@@ -189,12 +189,15 @@ pub fn set_kernel_stack(top: usize) {
     super::gdt::set_rsp0(top as u64);
 }
 
-/// The running task's saved user registers (the top of its kernel stack).
+/// The running task's saved user registers. syscall_entry parks the frame on
+/// the shared ring-0 stack (SYSCALL_KSTACK_TOP), not on the task's own kernel
+/// stack, so that is where the frame lives during a syscall.
 /// Only meaningful inside a syscall.
 pub fn user_frame() -> &'static mut UserFrame {
-    // SAFETY: KSTACK_TOP is the running task's stack top and syscall_entry put
-    // a UserFrame right below it; nothing else aliases it during the syscall.
-    unsafe { &mut *((KSTACK_TOP - USER_FRAME_SIZE) as *mut UserFrame) }
+    // SAFETY: SYSCALL_KSTACK_TOP is the stack syscall_entry runs dispatch on
+    // and it put a UserFrame right below it; nothing else aliases it during
+    // the syscall.
+    unsafe { &mut *((SYSCALL_KSTACK_TOP as usize - USER_FRAME_SIZE) as *mut UserFrame) }
 }
 
 /// Lay out a never-run task's kernel stack so that switching to it returns

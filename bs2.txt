@@ -1,0 +1,58 @@
+1..2
+ok 1 - Linux ran the script (harness self-check)
+# SeaBIOS (version 1.16.3-debian-1.16.3-2)
+# Booting from ROM..@@script
+# 42
+# beta
+# delta
+# 42
+# alpha
+# beta
+# delta
+# n=0
+# n=1
+# 1
+# n=0
+# n=1
+# bye, rustkernel
+# bye, rustkernel
+# sub
+# status=2
+# 106
+# 132
+# -156
+# bye, rustkernel
+# bye, rustkernel
+# z
+# @@done
+not ok 2 - busybox sh output matches Linux byte for byte
+# Booting from ROM..rustkernel: boot ok
+# rustkernel: arch: GDT, TSS (tr 0x28) and IDT loaded, cs 0x8, int3 round trip 1: ok
+# rustkernel: cmdline "console=ttyS0 rdinit=/init"
+# rustkernel: 9 memory map entries, 511 MiB usable
+# rustkernel: initrd 2040320 bytes
+# rustkernel: mm: 130944 frames, 130268 free
+# rustkernel: mm: frame alloc/dealloc ok
+# rustkernel: mm: heap Box/Vec/BTreeMap ok
+# rustkernel: mm: user address space map/read/unmap/isolate ok
+# rustkernel: vma self-test 8/8 PASSED
+# rustkernel: mm self-test 3/3 PASSED
+# rustkernel: uaccess: copy_to_user/copy_from_user ok
+# rustkernel: uaccess: bad pointer gives -EFAULT ok
+# rustkernel: uaccess: strncpy_from_user ok
+# rustkernel: uaccess self-test 4/4 PASSED
+# rustkernel: fs: newc parser (modes/owners/mtimes/rdev) ok
+# rustkernel: fs: trailing slash via symlink, .. at root ok
+# rustkernel: fs: unpacked 33 entries from the initramfs
+# rustkernel: fs: fixture tree ok
+# rustkernel: fs: modes/devices on the real tree ok
+# rustkernel: fs: file contents ok
+# rustkernel: fs: path walk (., .., symlinks) ok
+# rustkernel: fs self-test 6/6 PASSED
+# rustkernel: vfs self-test 8/8 PASSED
+# rustkernel: exec: entry and stack mapped ok
+# rustkernel: exec: initial stack (argc/argv/envp) ok
+# rustkernel: exec: auxv (PAGESZ/ENTRY/NULL) ok
+# rustkernel: exec self-test 3/3 PASSED
+# rustkernel: 375 syscalls known, write/exit_group live
+# rustkernel: running /init at 401000 rsp 7fffeffffe90
