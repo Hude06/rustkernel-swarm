@@ -30,6 +30,8 @@ import sys
 import tempfile
 import time
 
+import ext2fs
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 REF = pathlib.Path(os.environ.get("RK_REF", "/opt/ref"))
 SYSFUZZ = ROOT / "ref" / "sysfuzz"
@@ -147,7 +149,7 @@ def cpio(entries):
     return bytes(out)
 
 
-S_IFDIR, S_IFREG, S_IFLNK, S_IFCHR = 0o040000, 0o100000, 0o120000, 0o020000
+S_IFDIR, S_IFREG, S_IFLNK, S_IFCHR, S_IFBLK = 0o040000, 0o100000, 0o120000, 0o020000, 0o060000
 
 
 def fixture():
@@ -180,16 +182,19 @@ def initramfs(init_elf, extra=()):
 
 # ---------------------------------------------------------------- QEMU
 
-def qemu(kind, initrd, timeout, stop=("@@done",), kernel=None):
-    """Boot `kind` ("cand" or "ref") and return its console output (\\r removed)."""
+def qemu(kind, initrd, timeout, stop=("@@done",), kernel=None, smp=1, drive=None):
+    """Boot `kind` ("cand" or "ref") and return its console output (\\r removed).
+    `drive`, if given, is attached as a virtio-blk raw disk."""
     if kind == "ref":
         kernel, cmdline = REF / "vmlinuz", LINUX_CMDLINE
     else:
         cmdline = CAND_CMDLINE
-    args = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "512M", "-smp", "1",
+    args = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "512M", "-smp", str(smp),
             "-nographic", "-no-reboot", "-monitor", "none", "-serial", "stdio", "-nodefaults",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-kernel", str(kernel), "-initrd", str(initrd), "-append", cmdline]
+    if drive is not None:
+        args += ["-drive", f"file={drive},if=virtio,format=raw"]
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                          start_new_session=True)
     os.set_blocking(p.stdout.fileno(), False)
@@ -1213,9 +1218,12 @@ def libc_dynamic():
 def pthreads():
     """A seeded static glibc pthreads program (clone threads, TLS, pthread_once,
     barrier, mutex/condvar phases, rwlock, pthread_kill+sigwaitinfo, a detached
-    thread) runs on rustkernel and prints what Linux prints, byte for byte.
-    Every value is stored per thread and printed by main in creation order, so
-    the output is deterministic regardless of scheduling."""
+    thread) plus v2 contention: a contended mutex/atomic counter, a producer/
+    consumer bounded queue, concurrent rwlock readers against a writer (tear
+    check), per-thread join values, and 64 batched short-lived threads. Runs on
+    rustkernel and prints what Linux prints, byte for byte. Every value is
+    stored per thread or accumulated under a lock and printed by main in a
+    fixed order, so the output is deterministic regardless of scheduling."""
     seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
     prog = TMP / "pthreads-prog"
     src = (ROOT / "ref" / "programs" / "pthreads.c").read_text()
@@ -1404,6 +1412,50 @@ int main(void) {{
             printf("\\n");
         }}
     }}
+    /* PS: busybox ps -o comm over the live process table (task check-procfs-ps).
+     * Kernel worker thread names vary between runs, so the program captures the
+     * ps output through a pipe and prints only the stable entries (init, prog,
+     * ps), sorted. Flush the parent's stdio buffer first so ordering holds. */
+    fflush(NULL);
+    {{
+        int ppipe[2];
+        if (pipe(ppipe) != 0) printf("PS-pipe-failed\\n");
+        else {{
+            pid_t q = fork();
+            if (q == 0) {{
+                close(ppipe[0]);
+                dup2(ppipe[1], 1);
+                close(ppipe[1]);
+                char *psargv[] = {{"ps", "-o", "comm", 0}};
+                execve("/bin/ps", psargv, 0);
+                _exit(97);
+            }}
+            close(ppipe[1]);
+            static char pbuf[65536];
+            size_t off = 0, c;
+            while (off < sizeof pbuf && (c = read(ppipe[0], pbuf + off, sizeof pbuf - off)) > 0)
+                off += c;
+            close(ppipe[0]);
+            pbuf[off] = 0;
+            char *names[8];
+            int nn = 0;
+            char *p = pbuf;
+            while (*p) {{
+                char *nl = strchr(p, '\\n');
+                if (nl) *nl = 0;
+                if (strcmp(p, "init") == 0 || strcmp(p, "prog") == 0 || strcmp(p, "ps") == 0) {{
+                    if (nn < 8) names[nn++] = p;
+                }}
+                if (!nl) break;
+                p = nl + 1;
+            }}
+            qsort(names, nn, sizeof(names[0]), cmp_str);
+            for (int i = 0; i < nn; i++) printf("PS name %s\\n", names[i]);
+            int st;
+            if (q > 0) {{ wait4(q, &st, 0, NULL); printf("PS-wait status=%d\\n", st); }}
+        }}
+    }}
+    printf("PS-DONE\\n");
     printf("Z done\\n");
     return 0;
 }}
@@ -1412,9 +1464,10 @@ int main(void) {{
 
 @milestone
 def procfs():
-    """A seeded glibc-static program reads /proc/self/*, /proc/<pid>/* and /sys
-    and prints what Linux prints, byte for byte. The kernel needs procfs and a
-    minimal sysfs to pass."""
+    """A seeded glibc-static program reads /proc/self/*, /proc/<pid>/* and /sys,
+    then runs busybox ps -o comm over the live process table, and prints what
+    Linux prints, byte for byte. The kernel needs procfs and a minimal sysfs
+    to pass."""
     seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
     src = procfs_program(seed)
     prog = TMP / "proc-prog"
@@ -1422,6 +1475,8 @@ def procfs():
     init = build_program("exec_prog.c")
     extra = [("bin", S_IFDIR | 0o755, None, None),
              ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None),
+             ("bin/busybox", S_IFREG | 0o755, (REF / "busybox").read_bytes(), None),
+             ("bin/ps", S_IFLNK | 0o777, b"busybox", None),
              ("proc", S_IFDIR | 0o755, None, None),
              ("sys", S_IFDIR | 0o755, None, None)]
     ref = qemu("ref", initramfs(init, extra), 120)
@@ -1434,7 +1489,10 @@ def procfs():
         m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
         return m.group(1) if m else None
     rb, cb = body(ref), body(cand)
-    return [(rb is not None and "Z done" in rb, "Linux ran the program (harness self-check)", ref[-800:]),
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(ran(rb, 'Z done', 'PS-DONE'), "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "procfs output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
@@ -1609,6 +1667,272 @@ def preempt_timer():
             (cb is not None and cb == rb, "preempt-timer output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
+
+@milestone
+def smp():
+    """A seeded static glibc -pthread program run on -smp 4: the affinity
+    masks report the real CPU count, barrier-synchronized workers and a
+    detached racer produce deterministic per-slot values, and a fork child
+    does mmap/munmap churn while the parent waits. rustkernel must print what
+    Linux prints, byte for byte."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    prog = TMP / "smp-prog"
+    src = (ROOT / "ref" / "programs" / "smp_prog.c").read_text()
+    subprocess.run([cc(), "-static", "-pthread", "-O1", "-x", "c", f"-DSEED={seed}",
+                    "-o", str(prog), "-"], input=src, text=True, check=True)
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    init = build_program("exec_prog.c")
+    ref = qemu("ref", initramfs(init, extra), 120, smp=4)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel, smp=4)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(ran(rb, 'S-DONE'), "Linux ran the smp program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "smp program output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
+def virtio_blk_ext2_program(seed):
+    """A C source for milestone virtio-blk-ext2. Loads the ext4/virtio-blk
+    modules from the initramfs (silently, before the compared body), mknods
+    /dev/vda, mounts it ext4 at /mnt, runs a seeded write workload (nested
+    mkdirs, an indirect-block file, a double-indirect file, an append, a cross
+    directory rename, an unlink+rmdir, a truncate, a marker), walks the tree
+    printing a stable FNV-1a hash of every file, then syncs and unmounts. Only
+    deterministic values are printed."""
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/mount.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <errno.h>
+
+#define SEED {seed}
+
+static unsigned long long fnv(const unsigned char *p, size_t n) {{
+    unsigned long long h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; i++) {{ h ^= p[i]; h *= 0x100000001b3ULL; }}
+    return h;
+}}
+
+static unsigned long long rs;
+static unsigned char rnd(void) {{
+    rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (unsigned char)(rs >> 33);
+}}
+
+static int insmod(const char *path) {{
+    static unsigned char buf[3 * 1024 * 1024];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -100000 + fd;
+    ssize_t n = read(fd, buf, sizeof buf);
+    close(fd);
+    if (n < 0) return -200000;
+    return (int)syscall(SYS_init_module, buf, n, "");
+}}
+
+static int cmp_str(const void *a, const void *b) {{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}}
+
+static void walk(const char *dir, const char *rel) {{
+    DIR *d = opendir(dir);
+    if (!d) {{ printf("E %s <opendir>\\n", rel[0] ? rel : "."); return; }}
+    struct dirent *e;
+    char **names = NULL; size_t nn = 0, cap = 0;
+    while ((e = readdir(d))) {{
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (nn == cap) {{ cap = cap ? cap * 2 : 16; names = realloc(names, cap * sizeof *names); }}
+        names[nn++] = strdup(e->d_name);
+    }}
+    closedir(d);
+    qsort(names, nn, sizeof *names, cmp_str);
+    for (size_t i = 0; i < nn; i++) {{
+        char path[512], nrel[512];
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        if (rel[0]) snprintf(nrel, sizeof nrel, "%s/%s", rel, names[i]);
+        else snprintf(nrel, sizeof nrel, "%s", names[i]);
+        struct stat st;
+        if (stat(path, &st) < 0) {{ printf("E %s <stat %d>\\n", nrel, errno); continue; }}
+        if (S_ISDIR(st.st_mode)) {{
+            printf("D %s %o %ld\\n", nrel, st.st_mode & 07777, (long)st.st_size);
+            walk(path, nrel);
+        }} else {{
+            unsigned char buf[1 << 20];
+            int fd = open(path, O_RDONLY);
+            unsigned long long h = 0;
+            ssize_t k;
+            if (fd >= 0) {{
+                while ((k = read(fd, buf, sizeof buf)) > 0) h = fnv(buf, k) ^ (h * 31 + 7);
+                close(fd);
+            }}
+            printf("F %s %o %ld %016llx\\n", nrel, st.st_mode & 07777, (long)st.st_size, h);
+        }}
+        free(names[i]);
+    }}
+    free(names);
+}}
+
+static int write_file(const char *path, int size) {{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return fd;
+    static unsigned char buf[4096];
+    int left = size;
+    while (left > 0) {{
+        int n = left < (int)sizeof buf ? left : (int)sizeof buf;
+        for (int i = 0; i < n; i++) buf[i] = rnd();
+        ssize_t w = write(fd, buf, n);
+        if (w <= 0) {{ close(fd); return -1; }}
+        left -= (int)w;
+    }}
+    close(fd);
+    return 0;
+}}
+
+int main(void) {{
+    mount("proc", "/proc", "proc", 0, NULL);
+    const char *mods[] = {{"crc16", "libcrc32c", "crc32c_generic", "mbcache", "jbd2", "ext4", "virtio_blk"}};
+    for (int i = 0; i < 7; i++) {{
+        char p[64]; snprintf(p, sizeof p, "/lib/%s.ko", mods[i]);
+        insmod(p);  /* results are not compared: rustkernel may answer ENOSYS */
+    }}
+    unlink("/dev/vda");
+    mknod("/dev/vda", S_IFBLK | 0600, makedev(254, 0));
+    printf("@@prog\\n");
+    int mo = mount("/dev/vda", "/mnt", "ext4", 0, NULL);
+    printf("mount %d\\n", mo);
+    if (mo == 0) {{
+        rs = (unsigned long long)SEED * 2862933555777941757ULL + 3037000493ULL;
+        walk("/mnt", "");
+        /* Unlink the file inside the seeded subdirectory, then rmdir it,
+         * before creating anything of our own. */
+        DIR *sd = opendir("/mnt");
+        char sub[64] = {{0}};
+        if (sd) {{
+            struct dirent *e;
+            while ((e = readdir(sd))) {{
+                struct stat st;
+                char p[128]; snprintf(p, sizeof p, "/mnt/%s", e->d_name);
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || stat(p, &st) || !S_ISDIR(st.st_mode))
+                    continue;
+                if (st.st_nlink > 2) continue;  /* only the seeded subdir has one child */
+                snprintf(sub, sizeof sub, "%s", e->d_name);
+                break;
+            }}
+            closedir(sd);
+        }}
+        if (sub[0]) {{
+            char sp[192]; snprintf(sp, sizeof sp, "/mnt/%s", sub);
+            DIR *d2 = opendir(sp);
+            struct dirent *e2;
+            char victim[64] = {{0}};
+            while (d2 && (e2 = readdir(d2)))
+                if (strcmp(e2->d_name, ".") && strcmp(e2->d_name, "..")) {{ snprintf(victim, sizeof victim, "%s", e2->d_name); break; }}
+            if (d2) closedir(d2);
+            if (victim[0]) {{
+                char vp[256]; snprintf(vp, sizeof vp, "%s/%s", sp, victim);
+                printf("unlink %d\\n", unlink(vp));
+                printf("rmdir %d\\n", rmdir(sp));
+            }}
+        }}
+        /* Seeded sizes: one file over 12 blocks (single indirect), one over
+         * 268 blocks (double indirect at 1 KiB blocks). */
+        int sz_ind = 12 * 1024 + 1 + (rnd() << 8 | rnd());
+        int sz_big = 269 * 1024 + (rnd() << 8 | rnd());
+        printf("mkdir w1 %d\\n", mkdir("/mnt/w1", 0755));
+        printf("mkdir w1/w2 %d\\n", mkdir("/mnt/w1/w2", 0755));
+        printf("mkdir w1/w2/w3 %d\\n", mkdir("/mnt/w1/w2/w3", 0755));
+        printf("write indirect %d (%d bytes)\\n", write_file("/mnt/w1/indirect.bin", sz_ind), sz_ind);
+        printf("write big %d (%d bytes)\\n", write_file("/mnt/w1/big.bin", sz_big), sz_big);
+        int fa = open("/mnt/alpha.txt", O_WRONLY | O_APPEND);
+        static unsigned char ap[512];
+        for (int i = 0; i < 512; i++) ap[i] = rnd();
+        printf("append %d\\n", fa >= 0 && write(fa, ap, sizeof ap) == 512 ? 0 : -1);
+        if (fa >= 0) close(fa);
+        printf("rename %d\\n", rename("/mnt/gamma.dat", "/mnt/w1/w2/renamed.log"));
+        printf("truncate %d\\n", truncate("/mnt/beta.bin", 64 + rnd() % 256));
+        int fd = open("/mnt/marker", O_WRONLY | O_TRUNC, 0644);
+        if (fd >= 0) {{
+            char m[64]; int n = snprintf(m, sizeof m, "rustkernel virtio-blk-ext2 seed %d\\n", SEED);
+            write(fd, m, n); close(fd);
+        }}
+        printf("marker-write %d\\n", fd);
+        int fd2 = open("/mnt/marker", O_RDONLY);
+        char rb[128]; ssize_t k = fd2 >= 0 ? read(fd2, rb, sizeof rb - 1) : -1;
+        if (fd2 >= 0) {{ rb[k > 0 ? k : 0] = 0; close(fd2); }} else rb[0] = 0;
+        printf("marker-read %s\\n", rb);
+        walk("/mnt", "");
+        sync();
+        printf("umount %d\\n", umount("/mnt"));
+    }}
+    printf("Z done\\n");
+    printf("@@done\\n");
+    return 0;
+}}
+'''
+
+
+@milestone
+def virtio_blk_ext2():
+    """A seeded ext2 image (1 KiB blocks) on a virtio-blk disk: the kernel
+    loads the ext4 and virtio-blk modules, mounts the image, runs a seeded
+    write workload (nested mkdirs, single- and double-indirect files, append,
+    cross-directory rename, unlink+rmdir, truncate, marker) and reproduces
+    Linux's tree walks byte for byte. After each VM exits the harness parses
+    both disk images and compares the resulting trees. Needs init_module,
+    mknod, virtio-blk and ext4 mount support."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = virtio_blk_ext2_program(seed)
+    prog = TMP / "vbe-prog"
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"],
+                   input=src, text=True, check=True)
+    init = build_program("exec_prog.c")
+    mods = ROOT / "scripts" / "checks" / "ext2mods"
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None),
+             ("lib", S_IFDIR | 0o755, None, None),
+             ("mnt", S_IFDIR | 0o755, None, None),
+             ("dev", S_IFDIR | 0o755, None, None)]
+    for m in ["crc16", "libcrc32c", "crc32c_generic", "mbcache", "jbd2", "ext4", "virtio_blk"]:
+        extra.append((f"lib/{m}.ko", S_IFREG | 0o644, (mods / f"{m}.ko").read_bytes(), None))
+    ir = initramfs(init, extra)
+    disk = TMP / f"vbe-{seed}.img"
+    ext2fs.mkfs(str(disk), seed)
+    disk_ref = TMP / f"vbe-{seed}-ref.img"
+    disk_cand = TMP / f"vbe-{seed}-cand.img"
+    shutil.copyfile(disk, disk_ref)
+    shutil.copyfile(disk, disk_cand)
+    ref = qemu("ref", ir, 180, drive=str(disk_ref))
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", ir, 180, kernel=kernel, drive=str(disk_cand))
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    ref_tree = ext2fs.tree(str(disk_ref))
+    cand_tree = ext2fs.tree(str(disk_cand))
+    return [(rb is not None and "Z done" in rb, "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "virtio-blk ext2 output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}"),
+            (ref_tree and ref_tree == cand_tree, "disk images match after the guest writes (name, mode, size, content hash)",
+             f"--- ref disk\n{ref_tree}\n--- cand disk\n{cand_tree}")]
 
 
 def cmd_milestone(args):

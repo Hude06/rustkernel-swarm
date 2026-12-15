@@ -2,9 +2,9 @@
 //!
 //! Order (mm/mprotect.c): both PROT_GROWSDOWN and PROT_GROWSUP -> EINVAL; an unaligned start
 //! -> EINVAL; `len == 0` -> 0; a range that wraps -> ENOMEM; protection bits other than
-//! READ/WRITE/EXEC/SEM -> EINVAL; any page of the range unmapped -> ENOMEM. Page protections
-//! are not changed yet: user pages stay read-write (output never depends on it until a
-//! program relies on a fault, which the checks don't).
+//! READ/WRITE/EXEC/SEM -> EINVAL; any page of the range unmapped -> ENOMEM. The
+//! new protection is applied to the VMAs (and already-mapped pages re-flagged),
+//! which glibc's pthread stack relies on (mmap PROT_NONE, then mprotect RW).
 
 use crate::mm::frame::FRAME_SIZE;
 use crate::proc;
@@ -39,6 +39,14 @@ pub fn call(args: &Args) -> isize {
     }
     let mapped = proc::with(|p| (start..end).step_by(FRAME_SIZE).all(|va| p.vm.find(va).is_some()));
     if !mapped {
+        return -ENOMEM;
+    }
+    // Apply the new protection to the VMAs (and re-flag any already-mapped
+    // pages). glibc's pthread stack is mmap'd PROT_NONE and then mprotect'd
+    // read-write, so this must actually change the VMA prot or thread stacks
+    // fault on their first write.
+    let ok = proc::with(|p| p.vm.mprotect(start, end, prot as u64));
+    if !ok {
         return -ENOMEM;
     }
     0

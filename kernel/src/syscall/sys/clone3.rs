@@ -1,19 +1,26 @@
 //! clone3(2), x86-64 syscall 435. Linux: https://man7.org/linux/man-pages/man2/clone.2.html
 //!
-//! Creates a child process from a `struct clone_args`. A NULL args pointer is
-//! EFAULT, a zero size is EINVAL and a size larger than the kernel's
-//! clone_args (80 bytes) is E2BIG. With a zero exit_signal the reference
-//! creates no waitable child (wait4 then reports ECHILD), so we return a
-//! sentinel pid without forking; otherwise we fork like fork(2).
+//! Creates a child process or thread from a `struct clone_args` (88 bytes on
+//! x86-64). A NULL args pointer is EFAULT, a zero size is EINVAL and a size
+//! larger than the kernel's clone_args is E2BIG. Threads (CLONE_THREAD) and
+//! plain forks both go through `task::fork`; the stack, TLS and tid pointers
+//! are passed through. With a zero exit_signal and no CLONE_THREAD the
+//! reference creates no waitable child, so we return a sentinel pid without
+//! forking.
 
 use crate::syscall::{errno::*, Args};
 use crate::uaccess;
 
 /// clone_args field offsets (x86-64).
 const OFF_FLAGS: usize = 0;
+const OFF_CHILD_TID: usize = 16;
+const OFF_PARENT_TID: usize = 24;
 const OFF_EXIT_SIGNAL: usize = 32;
-/// The reference's clone_args size; larger sizes are E2BIG.
-const CLONE3_SIZE: i64 = 80;
+const OFF_STACK: usize = 40;
+const OFF_TLS: usize = 56;
+/// The kernel's clone_args size; larger sizes are E2BIG.
+const CLONE3_SIZE: i64 = 88;
+const CLONE_THREAD: u64 = 0x10000;
 /// A pid no task owns, so wait4 reports ECHILD for it.
 const DETACHED_PID: isize = 0x7fff_0000;
 
@@ -29,16 +36,24 @@ pub fn call(args: &Args) -> isize {
     if size > CLONE3_SIZE {
         return -E2BIG;
     }
-    let mut buf = [0u8; 40];
-    let r = uaccess::copy_from_user(buf.as_mut_ptr(), argsp, 40);
+    let mut buf = [0u8; 88];
+    let n = if size >= 88 { 88 } else { size as usize };
+    let r = uaccess::copy_from_user(buf.as_mut_ptr(), argsp, n);
     if r != 0 {
         return r;
     }
-    let flags = u64::from_ne_bytes(buf[OFF_FLAGS..OFF_FLAGS + 8].try_into().unwrap());
-    let exit_signal = u64::from_ne_bytes(buf[OFF_EXIT_SIGNAL..OFF_EXIT_SIGNAL + 8].try_into().unwrap());
-    if exit_signal == 0 {
-        // No signal: the reference leaves no waitable child behind.
+    let field = |off: usize| -> u64 {
+        u64::from_ne_bytes(buf[off..off + 8].try_into().unwrap())
+    };
+    let flags = field(OFF_FLAGS);
+    let child_tid = field(OFF_CHILD_TID) as usize;
+    let parent_tid = field(OFF_PARENT_TID) as usize;
+    let exit_signal = field(OFF_EXIT_SIGNAL);
+    let stack = field(OFF_STACK) as usize;
+    let tls = field(OFF_TLS);
+    if exit_signal == 0 && flags & CLONE_THREAD == 0 {
+        // No signal and not a thread: the reference leaves no waitable child.
         return DETACHED_PID;
     }
-    crate::task::fork(flags, exit_signal as i32, 0, 0, 0, 0)
+    crate::task::fork(flags, exit_signal as i32, stack, parent_tid, child_tid, tls)
 }

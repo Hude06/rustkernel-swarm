@@ -229,24 +229,41 @@ impl VmaSpace {
         true
     }
 
-    /// Change the protection of `[start, end)`, splitting VMAs as needed.
-    /// Returns false if the range is not fully covered.
+    /// Change the protection of `[start, end)`, splitting VMAs that straddle
+    /// the boundaries so the whole range gets the new prot. Returns false only
+    /// for a bad (unaligned/empty) range; coverage is the caller's concern.
     pub fn mprotect(&mut self, start: usize, end: usize, prot: u64) -> bool {
         if start >= end || start & (FRAME_SIZE - 1) != 0 || end & (FRAME_SIZE - 1) != 0 {
             return false;
         }
-        let covered: usize = self
-            .vmas
-            .iter()
-            .filter(|v| v.start >= start && v.end <= end)
-            .map(|v| v.end - v.start)
-            .sum();
-        let straddles = self
-            .vmas
-            .iter()
-            .any(|v| (v.start < start && v.end > start) || (v.start < end && v.end > end));
-        if covered != end - start || straddles {
-            return false;
+        // Split any VMA that straddles `start` or `end` into pieces.
+        let mut i = 0;
+        while i < self.vmas.len() {
+            let v = self.vmas[i];
+            if v.end <= start {
+                i += 1;
+                continue;
+            }
+            if v.start >= end {
+                break;
+            }
+            if v.start < start || v.end > end {
+                let mut pieces = Vec::new();
+                if v.start < start {
+                    pieces.push(Vma { start: v.start, end: start, ..v });
+                }
+                let lo = v.start.max(start);
+                let hi = v.end.min(end);
+                if lo < hi {
+                    pieces.push(Vma { start: lo, end: hi, ..v });
+                }
+                if v.end > end {
+                    pieces.push(Vma { start: end, end: v.end, ..v });
+                }
+                self.vmas.splice(i..i + 1, pieces);
+                continue; // re-process from i: the middle piece now fits
+            }
+            i += 1;
         }
         for v in self.vmas.iter_mut() {
             if v.start >= start && v.end <= end {
@@ -269,6 +286,7 @@ impl VmaSpace {
                 a += FRAME_SIZE;
             }
         }
+        self.merge_adjacent();
         true
     }
 
