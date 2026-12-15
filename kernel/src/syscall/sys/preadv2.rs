@@ -1,8 +1,9 @@
 //! preadv2(2), x86-64 syscall 327. Linux: https://man7.org/linux/man-pages/man2/preadv2.2.html
-//! Stub: returns -ENOSYS. Its parity item is `preadv2` (ref/sysfuzz/gen/preadv2.c, if listed).
+//!
+//! preadv plus RWF flags. Linux 6.12 does not reject unknown flag bits.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::{sys::xvec_common, Args};
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    xvec_common::preadv2(args.a0 as i64, args.a1, args.a2, args.a3 as i64, args.a4 as u64)
 }

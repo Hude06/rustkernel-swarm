@@ -52,6 +52,18 @@ pub enum CharDev {
     Raw(u32, u32),
 }
 
+impl CharDev {
+    /// The (major, minor) numbers Linux reports in st_rdev.
+    pub fn dev(&self) -> (u32, u32) {
+        match self {
+            CharDev::Console => (5, 1),
+            CharDev::Null => (1, 3),
+            CharDev::Zero => (1, 5),
+            CharDev::Raw(a, b) => (*a, *b),
+        }
+    }
+}
+
 /// What an inode is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InodeKind {
@@ -79,6 +91,10 @@ pub struct Inode {
     /// Extended attributes: (name, value) pairs in insertion order, the way
     /// simple_xattr lists them on tmpfs.
     pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Hard-link count (files only; directory nlink is computed as 2+subdirs).
+    pub nlink: usize,
+    /// Truncate-to size override; None means the size is `data.len()`.
+    pub size: Option<usize>,
 }
 
 pub type InodeRef = Rc<RefCell<Inode>>;
@@ -94,6 +110,8 @@ pub fn inode(kind: InodeKind, mode: u32) -> InodeRef {
         atime: (0, 0),
         mtime: (0, 0),
         xattrs: Vec::new(),
+        nlink: 1,
+        size: None,
     }))
 }
 
@@ -433,7 +451,145 @@ pub fn unlink(root: &InodeRef, path: &str) -> Result<(), isize> {
         return Err(EISDIR);
     }
     parent.borrow_mut().children.remove(&name);
+    let mut c = child.borrow_mut();
+    if c.nlink > 1 {
+        c.nlink -= 1;
+    }
     Ok(())
+}
+
+/// Hard-link `oldpath` onto `newpath`. With `follow`, a final symlink in
+/// `oldpath` is followed (linkat's AT_SYMLINK_FOLLOW); otherwise the link is
+/// made to the symlink inode itself, as plain link() does. Fails EEXIST if
+/// `newpath` exists, ENOENT/ENOTDIR if the parents are missing.
+pub fn link_at(root: &InodeRef, oldpath: &str, newpath: &str, follow: bool) -> Result<(), isize> {
+    let old_name = components(oldpath).last().ok_or(ENOENT)?.to_string();
+    let old_parent = parent_of(root, oldpath).ok_or(ENOENT)?;
+    if !matches!(old_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let target = old_parent
+        .borrow()
+        .children
+        .get(&old_name)
+        .cloned()
+        .ok_or(ENOENT)?;
+    let new_name = components(newpath).last().ok_or(ENOENT)?.to_string();
+    let new_parent = parent_of(root, newpath).ok_or(ENOENT)?;
+    if !matches!(new_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    if new_parent.borrow().children.contains_key(&new_name) {
+        return Err(EEXIST);
+    }
+    let inode = if follow {
+        // Resolve oldpath following the final symlink (linkat AT_SYMLINK_FOLLOW):
+        // resolve_noFollow's third arg is nofollow, so pass false to follow.
+        resolve_noFollow(root, oldpath, false)?
+    } else {
+        target
+    };
+    new_parent.borrow_mut().children.insert(new_name, inode.clone());
+    let mut c = inode.borrow_mut();
+    c.nlink += 1;
+    Ok(())
+}
+
+/// Rename `oldpath` onto `newpath`, replacing `newpath` if it exists. The
+/// entry is moved, not copied, so a symlink is renamed as a symlink. A file
+/// onto a directory is EISDIR; a directory onto a non-directory is ENOTDIR;
+/// a missing newpath parent is ENOENT. Renaming onto itself is a no-op 0.
+pub fn rename(root: &InodeRef, oldpath: &str, newpath: &str) -> Result<(), isize> {
+    let old_name = components(oldpath).last().ok_or(ENOENT)?.to_string();
+    let old_parent = parent_of(root, oldpath).ok_or(ENOENT)?;
+    if !matches!(old_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let child = old_parent
+        .borrow()
+        .children
+        .get(&old_name)
+        .cloned()
+        .ok_or(ENOENT)?;
+    let new_name = components(newpath).last().ok_or(ENOENT)?.to_string();
+    let new_parent = parent_of(root, newpath).ok_or(ENOENT)?;
+    if !matches!(new_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let existing = new_parent.borrow().children.get(&new_name).cloned();
+    if let Some(existing) = existing {
+        let ex_dir = matches!(existing.borrow().kind, InodeKind::Dir);
+        let ch_dir = matches!(child.borrow().kind, InodeKind::Dir);
+        if ex_dir && !ch_dir {
+            return Err(EISDIR);
+        }
+        if !ex_dir && ch_dir {
+            return Err(ENOTDIR);
+        }
+        new_parent.borrow_mut().children.remove(&new_name);
+    }
+    old_parent.borrow_mut().children.remove(&old_name);
+    new_parent.borrow_mut().children.insert(new_name, child);
+    Ok(())
+}
+
+/// renameat2 flags (linux/fs.h).
+pub const RENAME_NOREPLACE: u64 = 1;
+pub const RENAME_EXCHANGE: u64 = 2;
+pub const RENAME_WHITEOUT: u64 = 4;
+
+/// renameat2(2): `rename` plus flags. NOREPLACE fails with EEXIST if the
+/// target exists; EXCHANGE swaps the two entries; WHITEOUT leaves a char
+/// device (0:0) at the target and removes the source. Unknown flags are
+/// EINVAL.
+pub fn rename2(
+    root: &InodeRef,
+    oldpath: &str,
+    newpath: &str,
+    flags: u64,
+) -> Result<(), isize> {
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
+        return Err(EINVAL);
+    }
+    let old_name = components(oldpath).last().ok_or(ENOENT)?.to_string();
+    let old_parent = parent_of(root, oldpath).ok_or(ENOENT)?;
+    if !matches!(old_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let child = old_parent
+        .borrow()
+        .children
+        .get(&old_name)
+        .cloned()
+        .ok_or(ENOENT)?;
+    let new_name = components(newpath).last().ok_or(ENOENT)?.to_string();
+    let new_parent = parent_of(root, newpath).ok_or(ENOENT)?;
+    if !matches!(new_parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    let existing = new_parent.borrow().children.get(&new_name).cloned();
+
+    if flags & RENAME_NOREPLACE != 0 && existing.is_some() {
+        return Err(EEXIST);
+    }
+    if flags & RENAME_EXCHANGE != 0 {
+        let ex = existing.ok_or(ENOENT)?;
+        // Swap the two entries, handling the same-directory case (where a
+        // naive insert would overwrite one side with itself).
+        let tmp = child.clone();
+        old_parent.borrow_mut().children.insert(old_name, ex);
+        new_parent.borrow_mut().children.insert(new_name, tmp);
+        return Ok(());
+    }
+    if flags & RENAME_WHITEOUT != 0 {
+        // Move the source onto the target, then leave a whiteout (char 0:0)
+        // at the source — the overlayfs rename-whiteout behaviour.
+        let wo = inode(InodeKind::Chr(CharDev::Raw(0, 0)), S_IFCHR);
+        new_parent.borrow_mut().children.insert(new_name, child);
+        old_parent.borrow_mut().children.insert(old_name, wo);
+        return Ok(());
+    }
+    rename(root, oldpath, newpath)
 }
 /// Where a `seek` starts from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

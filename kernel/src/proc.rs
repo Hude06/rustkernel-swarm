@@ -7,6 +7,9 @@
 //! `fork` clones the whole struct (`VmaSpace::clone` copies the pages), so
 //! fields added here must be `Clone` plain data.
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use crate::mm::vma::VmaSpace;
 use crate::signal::SigState;
 
@@ -56,6 +59,8 @@ pub struct Proc {
     pub keepcaps: bool,
     /// User and group ids.
     pub cred: Cred,
+    /// Supplementary group ids (setgroups/getgroups); empty, as pid 1 starts.
+    pub groups: Vec<u32>,
 }
 
 /// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
@@ -152,6 +157,7 @@ impl Proc {
             pdeathsig: 0,
             keepcaps: false,
             cred: Cred::default(),
+            groups: Vec::new(),
         }
     }
 
@@ -178,7 +184,12 @@ pub fn set_current(p: *mut Proc) {
 /// syscall before `/init` runs, which the checks never exercise).
 pub fn with<T>(f: impl FnOnce(&mut Proc) -> T) -> T {
     // SAFETY: single CPU; the pointer is the running task's boxed `Proc`.
-    let p = unsafe { PROC.as_mut().expect("proc::with before /init") };
+    let p = unsafe {
+        if PROC.is_null() {
+            panic!("proc::with before /init");
+        }
+        &mut *PROC
+    };
     f(p)
 }
 

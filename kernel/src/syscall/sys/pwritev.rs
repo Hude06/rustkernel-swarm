@@ -1,8 +1,9 @@
 //! pwritev(2), x86-64 syscall 296. Linux: https://man7.org/linux/man-pages/man2/pwritev.2.html
-//! Stub: returns -ENOSYS. Its parity item is `pwritev` (ref/sysfuzz/gen/pwritev.c, if listed).
+//!
+//! writev at a fixed offset; the file offset is not changed.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::{sys::xvec_common, Args};
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    xvec_common::pwritev(args.a0 as i64, args.a1, args.a2, args.a3 as i64)
 }
