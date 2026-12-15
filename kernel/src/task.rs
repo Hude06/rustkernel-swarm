@@ -493,28 +493,68 @@ pub fn exit_current(status: i32) -> ! {
     unreachable!("a zombie is never resumed")
 }
 
-/// exit_group(2): end every task of the calling thread group. The group's
-/// tasks all go Gone (init never reaps); the machine stops when /init's group
-/// goes.
+/// exit_group(2): end every task of the calling thread group. The group stays
+/// waitable by its parent: the group-leader task becomes a reapable zombie and
+/// the other threads go Gone. The machine stops when /init's group goes.
 pub fn exit_group(status: i32) -> ! {
-    let me = current();
-    let tgid = me.pid;
+    let tgid = current().pid;
     if tgid == 1 {
+        // Linux panics when init exits; the checks have stopped reading by now.
         crate::halt();
     }
-    if me.clear_child_tid != 0 {
-        let z = 0i32;
-        crate::uaccess::copy_to_user(me.clear_child_tid, &z as *const i32 as *const u8, 4);
-        crate::syscall::sys::futex::wake_addr(me.clear_child_tid, 1);
+    // Wake anyone waiting on this group's clear_child_tid / set_tid_address.
+    {
+        let me = current();
+        if me.clear_child_tid != 0 {
+            let z = 0i32;
+            crate::uaccess::copy_to_user(me.clear_child_tid, &z as *const i32 as *const u8, 4);
+            crate::syscall::sys::futex::wake_addr(me.clear_child_tid, 1);
+        }
     }
+    let ct = crate::proc::with(|p| p.clear_child_tid);
+    if ct != 0 {
+        let z = 0i32;
+        crate::uaccess::copy_to_user(ct as usize, &z as *const i32 as *const u8, 4);
+        crate::syscall::sys::futex::wake_addr(ct as usize, 1);
+    }
+    // Reparent the group's children to init, as exit_current does for one task.
+    for t in tasks().iter_mut() {
+        if t.ppid == tgid {
+            t.ppid = 1;
+        }
+    }
+    // End every thread of the group. The group must stay waitable by its
+    // parent: the group-leader task (tid == tgid) becomes a reapable zombie;
+    // the other threads go Gone (never resumed, never separately reaped, as
+    // Linux's non-leader threads are without __WALL).
+    let mut leader = false;
     for t in tasks().iter_mut() {
         if t.pid == tgid {
-            t.state = State::Gone;
+            if t.tid == tgid {
+                t.state = State::Zombie(status);
+                leader = true;
+            } else {
+                t.state = State::Gone;
+            }
+        }
+    }
+    if !leader {
+        // The leader task is already gone/reaped: make the caller the reapable
+        // zombie so the parent still observes the group's exit.
+        current().state = State::Zombie(status);
+    }
+    // Close the shared fd table if this group uniquely owned it (a thread with
+    // shared descriptors leaves them open, as Linux does).
+    {
+        let me = current();
+        if Rc::strong_count(&me.files) == 1 {
+            // SAFETY: unique owner; single CPU.
+            unsafe { Rc::get_mut(&mut me.files).unwrap_unchecked().fds = crate::fs::vfs::FdTable::new() };
         }
     }
     match pick_next() {
         Some(i) => switch_to(i),
-        None => crate::halt(),
+        None => crate::halt(), // nothing left to run
     }
     unreachable!("an exit_group task is never resumed")
 }
