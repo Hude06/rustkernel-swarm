@@ -60,57 +60,28 @@ pub fn call(args: &Args) -> isize {
         if path.is_empty() {
             return Err(ENOENT);
         }
-        let full = if path.starts_with('/') {
-            path.clone()
-        } else {
-            let mut s = p.cwd.clone();
-            if !s.ends_with('/') {
-                s.push('/');
-            }
-            s.push_str(&path);
-            s
-        };
         let opath = flags & O_PATH != 0;
         let excl = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
-        let inode = if opath {
-            // O_PATH never follows the final component.
-            vfs::resolve_noFollow(&p.root, &full, true)?
-        } else if excl {
-            match vfs::resolve_noFollow(&p.root, &full, true) {
-                Ok(_) => return Err(EEXIST),
-                Err(ENOENT) => {
-                    let umask = crate::proc::with(|q| q.umask) as u32;
-                    vfs::create_follow(&p.root, &full, mode & !umask, true)?
+        // O_PATH, O_NOFOLLOW and O_CREAT|O_EXCL never follow the final component.
+        let nofollow = opath || flags & O_NOFOLLOW != 0 || excl;
+        // proc::lookup resolves relative to dirfd (AT_FDCWD -> cwd, absolute ->
+        // root, real dirfd -> that directory) and reports ENOTDIR for a
+        // non-directory dirfd, exactly as Linux's openat2 does.
+        let inode = match proc::lookup(p, dirfd, &path, nofollow) {
+            Ok(i) => {
+                if excl || (flags & O_EXCL != 0 && flags & O_CREAT != 0) {
+                    return Err(EEXIST);
                 }
-                Err(e) => return Err(e),
+                if flags & O_NOFOLLOW != 0 && matches!(i.borrow().kind, vfs::InodeKind::Link) {
+                    return Err(ELOOP);
+                }
+                i
             }
-        } else if flags & O_NOFOLLOW != 0 {
-            match vfs::resolve_noFollow(&p.root, &full, true) {
-                Ok(i) => {
-                    if matches!(i.borrow().kind, vfs::InodeKind::Link) {
-                        return Err(ELOOP);
-                    }
-                    i
-                }
-                Err(e) => return Err(e),
+            Err(ENOENT) if flags & O_CREAT != 0 => {
+                let umask = crate::proc::with(|q| q.umask) as u32;
+                create_at(p, dirfd, &path, mode & !umask, flags & O_EXCL != 0)?
             }
-        } else {
-            match vfs::resolve_e(&p.root, &full) {
-                Ok(i) => {
-                    if flags & O_EXCL != 0 && flags & O_CREAT != 0 {
-                        return Err(EEXIST);
-                    }
-                    i
-                }
-                Err(ENOENT) if flags & O_CREAT != 0 => {
-                    let umask = crate::proc::with(|q| q.umask) as u32;
-                    match vfs::create_follow(&p.root, &full, mode & !umask, flags & O_EXCL != 0) {
-                        Ok(i) => i,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+            Err(e) => return Err(e),
         };
         if !opath {
             if flags & O_TRUNC != 0 && matches!(inode.borrow().kind, vfs::InodeKind::File) {
@@ -128,4 +99,25 @@ pub fn call(args: &Args) -> isize {
         Ok(fd as isize)
     })
     .unwrap_or_else(|e: isize| -e)
+}
+
+/// O_CREAT's create step for openat2, resolved relative to dirfd the same way
+/// proc::lookup resolves the path.
+fn create_at(p: &proc::Proc, dirfd: i64, path: &str, mode: u32, excl: bool) -> Result<vfs::InodeRef, isize> {
+    if path.starts_with('/') {
+        return vfs::create_follow(&p.root, path, mode, excl);
+    }
+    if dirfd != proc::AT_FDCWD {
+        let of = p.fds.get(dirfd as u32).ok_or(EBADF)?;
+        if !matches!(of.inode.borrow().kind, vfs::InodeKind::Dir) {
+            return Err(ENOTDIR);
+        }
+        return vfs::create_follow(&of.inode, path, mode, excl);
+    }
+    let mut full = p.cwd.clone();
+    if !full.ends_with('/') {
+        full.push('/');
+    }
+    full.push_str(path);
+    vfs::create_follow(&p.root, &full, mode, excl)
 }
