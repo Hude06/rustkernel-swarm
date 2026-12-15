@@ -246,13 +246,13 @@ extern "C" fn exception(f: &mut Frame) {
     }
     // Compact raw report: vec rip cs ss rsp cr2.
     crate::serial::write_bytes(b"EXC ");
-    let mut vals = [f.vector, f.rip, f.cs, f.ss, f.rsp, cr2()];
+    let mut vals = [f.vector, f.rip, f.cs, f.ss, f.rsp, cr2(), f.error];
     for (i, v) in vals.iter().enumerate() {
         if i > 0 {
             crate::serial::write_byte(b' ');
         }
         for shift in (0..64).rev().step_by(4) {
-            crate::serial::write_byte(b'0' + ((*v >> shift) & 0xf) as u8);
+            crate::serial::write_byte(b"0123456789abcdef"[((*v >> shift) & 0xf) as usize]);
         }
     }
     crate::serial::write_byte(b'\n');
