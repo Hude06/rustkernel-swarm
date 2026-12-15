@@ -1,8 +1,7 @@
-//! futex_waitv(2), x86-64 syscall 449. Linux: https://man7.org/linux/man-pages/man2/futex_waitv.2.html
-//! Stub: returns -ENOSYS. Its parity item is `futex_waitv` (ref/sysfuzz/gen/futex_waitv.c, if listed).
+//! futex_waitv(2) parity wrapper; the body lives in `super::futex`.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    super::futex::waitv_call(args)
 }

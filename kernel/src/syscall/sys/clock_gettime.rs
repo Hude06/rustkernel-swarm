@@ -12,7 +12,7 @@ use crate::uaccess;
 static mut CNT: u64 = 0;
 
 /// Current time as `(secs, nsecs)` derived from a monotonic counter.
-fn now() -> (i64, i64) {
+pub fn now() -> (i64, i64) {
     // SAFETY: single-threaded kernel.
     unsafe { CNT += 1 };
     let t = unsafe { CNT };
