@@ -10,9 +10,9 @@ use crate::uaccess;
 const AT_FDCWD: i64 = -100;
 
 pub fn call(args: &Args) -> isize {
-    let from_dfd = args.a0 as i64;
+    let from_dfd = args.a0 as i32 as i64;
     let from = args.a1 as usize;
-    let to_dfd = args.a2 as i64;
+    let to_dfd = args.a2 as i32 as i64;
     let to = args.a3 as usize;
     let flags = args.a4 as u32;
     if flags == 0 {
