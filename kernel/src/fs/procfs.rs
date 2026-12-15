@@ -34,9 +34,9 @@ const TASK_NAMES: [&str; 56] = [
 ];
 
 /// The top-level names of sysfs, as the reference kernel lists them.
-const SYS_NAMES: [&str; 12] = [
+const SYS_NAMES: [&str; 11] = [
     "block", "bus", "class", "dev", "devices", "firmware", "fs", "hypervisor", "kernel", "module",
-    "power", "sys",
+    "power",
 ];
 
 /// The /proc root inode (mounted at the mountpoint).

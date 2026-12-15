@@ -345,6 +345,10 @@ fn walk(root: &InodeRef, path: &str, follow_last: bool) -> Result<InodeRef, isiz
         cur_path.push_str(&comp);
         stack.push(next);
     }
+    // If the resolved path is itself a mountpoint, serve the mounted root.
+    if let Some(m) = find_mount(&cur_path) {
+        return Ok(m);
+    }
     let end = stack.pop().unwrap();
     if trailing_slash && !matches!(end.borrow().kind, InodeKind::Dir) {
         return Err(ENOTDIR);
