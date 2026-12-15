@@ -9,18 +9,12 @@
 //! (16 bytes) and `AT_NULL`. `unsafe` stays here and in `mm`; callers get a
 //! safe `Loaded { entry, rsp }`.
 
-<<<<<<< HEAD
 extern crate alloc;
 
 use alloc::vec::Vec;
 
 use crate::mm::frame::FRAME_SIZE;
 use crate::mm::vma::{VmaSpace, PROT_EXEC, PROT_READ, PROT_WRITE};
-=======
-use crate::mm::frame::{alloc_frame, dealloc_frame, FRAME_SIZE};
-use crate::mm::pagetable::{AddressSpace, PageFlags};
-use crate::mm::phys_to_virt;
->>>>>>> origin/main
 
 // ELF64 header and program header fields we need.
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -160,67 +154,11 @@ pub fn load(vm: &mut VmaSpace, data: &[u8], argv: &[&[u8]], envp: &[&[u8]], exec
         }
         let start = p_vaddr & !(FRAME_SIZE - 1);
         let end = (p_vaddr + p_memsz + FRAME_SIZE - 1) & !(FRAME_SIZE - 1);
-<<<<<<< HEAD
         image_end = image_end.max(end);
         // Data goes in through the direct map, so read-only text is fine; a
         // page shared with the previous segment keeps its frame and contents.
         vm.map_populated(start, end - start, prot).map_err(|_| LoadError::OutOfMemory)?;
         if !vm.write_bytes(p_vaddr, &data[p_offset..p_offset + p_filesz]) {
-=======
-        let mut va = start;
-        while va < end {
-            let frame = alloc_frame().ok_or(LoadError::OutOfMemory)?;
-            // Zero the frame first: the part past p_filesz (bss) must be zero,
-            // and a fresh frame is not guaranteed to be.
-            unsafe { core::ptr::write_bytes(phys_to_virt(frame.addr()) as *mut u8, 0, FRAME_SIZE) };
-            let copy_from = p_offset + va.wrapping_sub(p_vaddr);
-            if va + FRAME_SIZE <= p_vaddr + p_filesz && copy_from + FRAME_SIZE <= data.len() {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(data[copy_from..].as_ptr(), phys_to_virt(frame.addr()) as *mut u8, FRAME_SIZE);
-                }
-            } else {
-                // Partial or bss page: copy what exists, leave the rest zero.
-                let have = (p_vaddr + p_filesz).saturating_sub(va).min(FRAME_SIZE);
-                if have > 0 && copy_from + have <= data.len() {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(data[copy_from..].as_ptr(), phys_to_virt(frame.addr()) as *mut u8, have);
-                    }
-                }
-            }
-            if aspace.map_page(va, frame, flags).is_err() {
-                dealloc_frame(frame);
-                return Err(LoadError::OutOfMemory);
-            }
-            va += FRAME_SIZE;
-        }
-    }
-
-    // Build the initial stack. Layout, from RSP upward:
-    //   argc | argv[0] | NULL | envp NULL | auxv pairs ... AT_NULL |
-    //   (padding) | AT_RANDOM's 16 bytes | argv0's NUL-terminated string.
-    // The fixed-size region (96 bytes) starts 16-byte aligned, so RSP itself
-    // needs no padding below it.
-    let argv0_bytes = argv0.as_bytes();
-    let mut sp = STACK_TOP;
-    sp -= 16; // AT_RANDOM bytes live here
-    let random_at = sp;
-    sp -= argv0_bytes.len() + 1;
-    let argv0_at = sp;
-    sp &= !15;
-    sp -= 160; // auxv (8 pairs = 128) + envp NULL + argv NULL + argv[0] + argc
-    let rsp = sp;
-    let auxv_at = rsp + 32;
-
-    // Map the stack pages.
-    let start = rsp & !(FRAME_SIZE - 1);
-    let end = (STACK_TOP + FRAME_SIZE - 1) & !(FRAME_SIZE - 1);
-    let mut va = start;
-    while va < end {
-        let frame = alloc_frame().ok_or(LoadError::OutOfMemory)?;
-        unsafe { core::ptr::write_bytes(phys_to_virt(frame.addr()) as *mut u8, 0, FRAME_SIZE) };
-        if aspace.map_page(va, frame, PageFlags::READ_WRITE).is_err() {
-            dealloc_frame(frame);
->>>>>>> origin/main
             return Err(LoadError::OutOfMemory);
         }
     }
