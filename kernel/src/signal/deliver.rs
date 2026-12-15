@@ -27,7 +27,7 @@ pub const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
 pub const SA_RESETHAND: u64 = 0x4000_0000;
 pub const SA_NODEFER: u64 = 0x2000_0000;
-pub const SA_SIGINFO: u64 = 0x0004_0000;
+pub const SA_SIGINFO: u64 = 0x0000_0004;
 
 /// si_code values.
 pub const SI_USER: i32 = 0;

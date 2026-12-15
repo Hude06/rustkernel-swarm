@@ -10,7 +10,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, USER_CS, USER_DS};
+use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 
 pub const BREAKPOINT: u64 = 3;
 pub const DOUBLE_FAULT: u64 = 8;
@@ -235,15 +235,18 @@ fn timer_irq(f: &mut Frame) {
     if crate::task::current_pid() == 0 {
         return; // no task yet (boot self-tests)
     }
-    // Like the page-fault path: the CPU may push the TSS GDT slots (0x33/0x2b)
-    // instead of the real user segments; normalize before iretq.
+    // Normalize the frame's segments before iretq. For a ring-3 interrupt the
+    // CPU may push the TSS GDT slots (0x33/0x2b) instead of the real user
+    // segments. Observed on the pause(2) syscall (which re-enables IF and
+    // yields): the timer can fire mid stack-switch and the CPU pushes
+    // data-segment values (CS=0x10/SS=0x18); `iretq` to a data-segment CS
+    // #GPs. Force the correct pair for the interrupted privilege level.
     if f.cs & 3 == 3 {
-        if f.cs != USER_CS as u64 {
-            f.cs = USER_CS as u64;
-        }
-        if f.ss != USER_DS as u64 {
-            f.ss = USER_DS as u64;
-        }
+        f.cs = USER_CS as u64;
+        f.ss = USER_DS as u64;
+    } else {
+        f.cs = KERNEL_CS as u64;
+        f.ss = KERNEL_DS as u64;
     }
     crate::task::tick_timers();
     if f.cs & 3 == 3 {
