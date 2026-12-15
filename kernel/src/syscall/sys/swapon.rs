@@ -1,8 +1,26 @@
-//! swapon(2), x86-64 syscall 167. Linux: https://man7.org/linux/man-pages/man2/swapon.2.html
-//! Stub: returns -ENOSYS. Its parity item is `swapon` (ref/sysfuzz/gen/swapon.c, if listed).
+//! swapon(2), x86-64 syscall 162? — x86-64 number per table.rs. Linux:
+//! https://man7.org/linux/man-pages/man2/swapon.2.html
+//!
+//! There is no swap area; a path that does not exist is ENOENT and a bad
+//! pointer is EFAULT.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::fs::vfs;
+use crate::syscall::at;
+use crate::syscall::{proc, Args};
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    let path = match at::user_path(args.a0) {
+        Ok(p) => p,
+        Err(e) => return -e,
+    };
+    proc::with(|p| {
+        let full = match at::abs_path(p, proc::AT_FDCWD, &path) {
+            Ok(f) => f,
+            Err(e) => return -e,
+        };
+        match vfs::resolve_e(&p.root, &full) {
+            Ok(_) => 0,
+            Err(e) => -e,
+        }
+    })
 }
