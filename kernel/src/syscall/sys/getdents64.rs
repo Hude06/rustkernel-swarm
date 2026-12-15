@@ -35,7 +35,7 @@ fn dtype(kind: &InodeKind, mode: u32) -> u8 {
 }
 
 pub fn call(args: &Args) -> isize {
-    let fd = args.a0 as i64;
+    let fd = args.a0 as i32 as i64;
     let ptr = args.a1;
     let count = args.a2;
     if count == 0 {

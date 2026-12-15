@@ -10,7 +10,7 @@ use crate::syscall::{errno::*, proc, Args};
 use crate::uaccess;
 
 pub fn call(args: &Args) -> isize {
-    let fd = args.a0 as i64;
+    let fd = args.a0 as i32 as i64;
     let ptr = args.a1;
     let count = args.a2;
     proc::with(|p| {

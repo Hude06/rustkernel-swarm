@@ -5,5 +5,5 @@
 use crate::syscall::{sys::xvec_common, Args};
 
 pub fn call(args: &Args) -> isize {
-    xvec_common::preadv2(args.a0 as i64, args.a1, args.a2, args.a3 as i64, args.a4 as u64)
+    xvec_common::preadv2(args.a0 as i32 as i64, args.a1, args.a2, args.a3 as i64, args.a4 as u64)
 }

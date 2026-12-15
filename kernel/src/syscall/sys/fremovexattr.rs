@@ -3,5 +3,5 @@
 use crate::syscall::{sys::xattr_common, Args};
 
 pub fn call(args: &Args) -> isize {
-    xattr_common::fremove(args.a0 as i64, args.a1)
+    xattr_common::fremove(args.a0 as i32 as i64, args.a1)
 }

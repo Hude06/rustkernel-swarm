@@ -12,7 +12,7 @@ use crate::fs::vfs::SeekFile;
 use crate::syscall::{errno::*, proc, Args};
 
 pub fn call(args: &Args) -> isize {
-    let fd = args.a0 as i64;
+    let fd = args.a0 as i32 as i64;
     let off = args.a1 as isize;
     let whence = args.a2 as u32;
     proc::with(|p| -> Result<isize, isize> {
