@@ -940,6 +940,152 @@ BUSYBOX_APPLET_LINKS = sorted(set(BUSYBOX_APPLETS + [
     "true", "false", "test"]))
 
 
+def libc_dynamic_program(seed):
+    """A dynamically linked C program generated from the seed: stdio, bulk
+    malloc/realloc with checksums, bulk file I/O with partial reads and an
+    EOF read, dlopen of libm + cos(), a dlopen failure path, atexit and a
+    seed-derived exit code. Only stable values are printed."""
+    import random
+    r = random.Random(seed)
+    n_bulk = r.randint(2048, 8192)
+    chunk = r.randint(7, 64)
+    ints = [r.randint(-1000, 1000) for _ in range(3)]
+    dbl = round(r.uniform(-10, 10), 6)
+    exit_code = r.randint(0, 250)
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dlfcn.h>
+
+static void fin(void) {{ printf("atexit fired\\n"); }}
+
+int main(void) {{
+    atexit(fin);
+    printf("A ints %d %d %d\\n", {ints[0]}, {ints[1]}, {ints[2]});
+    printf("B dbl %.6f\\n", {dbl});
+    {{ /* bulk malloc/realloc with checksums */
+        unsigned st = {seed & 0xffffffff}u;
+        size_t n = {n_bulk};
+        unsigned char *b = malloc(n);
+        if (!b) {{ printf("C malloc-failed\\n"); return 90; }}
+        unsigned long long sum = 0;
+        for (size_t i = 0; i < n; i++) {{
+            st = st * 1103515245u + 12345u;
+            b[i] = (unsigned char)(st >> 16);
+            sum += b[i];
+        }}
+        size_t n2 = n * 2;
+        unsigned char *b2 = realloc(b, n2);
+        if (!b2) {{ printf("C realloc-failed\\n"); return 91; }}
+        for (size_t i = n; i < n2; i++) {{
+            st = st * 1103515245u + 12345u;
+            b2[i] = (unsigned char)(st >> 8);
+            sum += b2[i];
+        }}
+        free(b2);
+        printf("C bulk sum=%llu n=%zu n2=%zu\\n", sum, n, n2);
+    }}
+    {{ /* bulk file I/O, partial reads, read past EOF */
+        unsigned st = {(seed >> 8) & 0xffffffff}u;
+        size_t n = {n_bulk};
+        FILE *f = fopen("/scratch/libc-dyn.dat", "w");
+        if (!f) {{ printf("D fopen-w-failed\\n"); return 92; }}
+        unsigned char buf[{chunk}];
+        size_t written = 0;
+        while (written < n) {{
+            size_t k = n - written < {chunk} ? n - written : {chunk};
+            for (size_t i = 0; i < k; i++) {{
+                st = st * 1103515245u + 12345u;
+                buf[i] = (unsigned char)(st >> 20);
+            }}
+            if (fwrite(buf, 1, k, f) != k) {{ printf("D fwrite-short\\n"); return 93; }}
+            written += k;
+        }}
+        fclose(f);
+        f = fopen("/scratch/libc-dyn.dat", "r");
+        if (!f) {{ printf("D fopen-r-failed\\n"); return 94; }}
+        unsigned long long sum = 0;
+        size_t got = 0;
+        while (got < n) {{
+            size_t k = fread(buf, 1, {chunk}, f);
+            if (k == 0) break;
+            for (size_t i = 0; i < k; i++) sum += buf[i];
+            got += k;
+        }}
+        int eof = fgetc(f);
+        printf("D file sum=%llu got=%zu eof=%d\\n", sum, got, eof);
+        fseek(f, 0, SEEK_SET);
+        int c = fgetc(f);
+        printf("D rewind first=%d\\n", c);
+        fclose(f);
+    }}
+    {{ /* dlopen libm, call cos; then a dlopen failure path */
+        void *h = dlopen("libm.so.6", RTLD_NOW);
+        if (!h) {{ printf("E dlopen-failed %s\\n", dlerror()); return 95; }}
+        double (*cosf)(double) = (double (*)(double))dlsym(h, "cos");
+        if (!cosf) {{ printf("E dlsym-failed\\n"); return 96; }}
+        printf("E cos %.17g\\n", cosf({dbl}));
+        void *h2 = dlopen("libnope.so.9", RTLD_NOW);
+        printf("F dlopen-missing %s\\n", h2 ? "loaded" : "failed");
+        if (h2) dlclose(h2);
+        dlclose(h);
+    }}
+    printf("G exit %d\\n", {exit_code});
+    return {exit_code};
+}}
+'''
+
+
+@milestone
+
+def libc_dynamic():
+    """A seeded dynamically linked C program (ld-linux, libc.so.6, libm for
+    dlopen) runs on rustkernel and prints what Linux prints, byte for byte."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = libc_dynamic_program(seed)
+    prog = TMP / "libc-dyn-prog"
+    subprocess.run([cc(), "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    # Every library ldd lists (plus libm for dlopen) goes into the initramfs at
+    # its real path, so the dynamic loader finds it like on Linux.
+    seen = set()
+    ldd = subprocess.run(["ldd", str(prog)], capture_output=True, text=True).stdout
+    paths = []
+    for l in ldd.splitlines():
+        for tok in l.split():
+            if tok.startswith("/"):
+                paths.append(tok)
+                break
+    paths += ["/lib/x86_64-linux-gnu/libm.so.6", "/lib64/libm.so.6"]
+    for p in paths:
+        q = pathlib.Path(p)
+        if p in seen or not q.exists():
+            continue
+        seen.add(p)
+        parts = p.strip("/").split("/")
+        for i in range(len(parts) - 1):
+            d = "/".join(parts[:i + 1])
+            if d not in seen:
+                seen.add(d)
+                extra.append((d, S_IFDIR | 0o755, None, None))
+        extra.append((p, S_IFREG | 0o755, q.read_bytes(), None))
+    init = build_program("exec_prog.c")
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(rb is not None, "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "dynamic program output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
 def cmd_milestone(args):
     name = args[0]
     if name not in MILESTONES:
