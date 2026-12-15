@@ -1351,45 +1351,49 @@ int main(void) {{
             printf("\\n");
         }}
     }}
-    /* Q: a named child, read through /proc/<pid> */
-    int qpipe[2];
-    if (pipe(qpipe) != 0) return 96;
+    /* Q: a named child, read through /proc/<pid>. The child signals it is
+     * alive on qpipe, then blocks reading qblock (the parent holds no write
+     * end, so the read sleeps and yields the CPU) instead of pausing or
+     * sleeping, which this cooperative kernel would spin on. The parent reads
+     * the child's comm and state, then leaves it blocked; no signals or
+     * timers are needed. */
+    int qpipe[2], qblock[2];
+    if (pipe(qpipe) != 0 || pipe(qblock) != 0) return 96;
     pid_t p = fork();
     if (p == 0) {{
         close(qpipe[0]);
         prctl(PR_SET_NAME, CHILD_NAME, 0, 0, 0);
-        struct timespec ts = {{ NAP_MS / 1000, (NAP_MS % 1000) * 1000000L }};
-        nanosleep(&ts, NULL);
         char c = 'k';
         ssize_t w = write(qpipe[1], &c, 1);
         (void)w;
-        close(qpipe[1]);
-        for (;;) pause(); /* stay alive and sleeping until the parent kills us */
+        char d;
+        for (;;) {{ /* block here until the VM shuts down */
+            ssize_t r = read(qblock[0], &d, 1);
+            if (r <= 0) break;
+        }}
+        _exit(0);
     }}
     close(qpipe[1]);
+    close(qblock[1]); /* parent holds no write end: the child's read stays blocked */
     {{ char c; ssize_t n = read(qpipe[0], &c, 1); (void)n; }}
     close(qpipe[0]);
+    close(qblock[0]);
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/comm", (int)p);
     read_small(path, buf, sizeof buf);
     buf[strcspn(buf, "\\n")] = 0;
     printf("Q childcomm %s\\n", buf);
     snprintf(path, sizeof path, "/proc/%d/stat", (int)p);
-    /* The child writes the pipe then calls pause(); poll its state until it is
-     * observably S so the printed state is deterministic on both sides. */
+    /* Poll the child's state until it is observably S (it blocks almost at
+     * once, so this settles in a couple of reads) for deterministic output. */
     char cstate = '?';
     for (int tries = 0; tries < 400; tries++) {{
         read_small(path, buf, sizeof buf);
         char *sp = strrchr(buf, ')');
         cstate = sp ? *(sp + 2) : '?';
         if (cstate == 'S') break;
-        struct timespec ts = {{ 0, 5 * 1000000L }};
-        nanosleep(&ts, NULL);
     }}
     printf("Q childstate %c\\n", cstate);
-    int status;
-    kill(p, SIGKILL);
-    wait4(p, &status, 0, NULL);
     /* R: /sys basics */
     {{
         DIR *d = opendir("/sys");
@@ -1405,6 +1409,50 @@ int main(void) {{
             printf("\\n");
         }}
     }}
+    /* PS: busybox ps -o comm over the live process table (task check-procfs-ps).
+     * Kernel worker thread names vary between runs, so the program captures the
+     * ps output through a pipe and prints only the stable entries (init, prog,
+     * ps), sorted. Flush the parent's stdio buffer first so ordering holds. */
+    fflush(NULL);
+    {{
+        int ppipe[2];
+        if (pipe(ppipe) != 0) printf("PS-pipe-failed\\n");
+        else {{
+            pid_t q = fork();
+            if (q == 0) {{
+                close(ppipe[0]);
+                dup2(ppipe[1], 1);
+                close(ppipe[1]);
+                char *psargv[] = {{"ps", "-o", "comm", 0}};
+                execve("/bin/ps", psargv, 0);
+                _exit(97);
+            }}
+            close(ppipe[1]);
+            static char pbuf[65536];
+            size_t off = 0, c;
+            while (off < sizeof pbuf && (c = read(ppipe[0], pbuf + off, sizeof pbuf - off)) > 0)
+                off += c;
+            close(ppipe[0]);
+            pbuf[off] = 0;
+            char *names[8];
+            int nn = 0;
+            char *p = pbuf;
+            while (*p) {{
+                char *nl = strchr(p, '\\n');
+                if (nl) *nl = 0;
+                if (strcmp(p, "init") == 0 || strcmp(p, "prog") == 0 || strcmp(p, "ps") == 0) {{
+                    if (nn < 8) names[nn++] = p;
+                }}
+                if (!nl) break;
+                p = nl + 1;
+            }}
+            qsort(names, nn, sizeof(names[0]), cmp_str);
+            for (int i = 0; i < nn; i++) printf("PS name %s\\n", names[i]);
+            int st;
+            if (q > 0) {{ wait4(q, &st, 0, NULL); printf("PS-wait status=%d\\n", st); }}
+        }}
+    }}
+    printf("PS-DONE\\n");
     printf("Z done\\n");
     return 0;
 }}
@@ -1413,9 +1461,10 @@ int main(void) {{
 
 @milestone
 def procfs():
-    """A seeded glibc-static program reads /proc/self/*, /proc/<pid>/* and /sys
-    and prints what Linux prints, byte for byte. The kernel needs procfs and a
-    minimal sysfs to pass."""
+    """A seeded glibc-static program reads /proc/self/*, /proc/<pid>/* and /sys,
+    then runs busybox ps -o comm over the live process table, and prints what
+    Linux prints, byte for byte. The kernel needs procfs and a minimal sysfs
+    to pass."""
     seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
     src = procfs_program(seed)
     prog = TMP / "proc-prog"
@@ -1423,6 +1472,8 @@ def procfs():
     init = build_program("exec_prog.c")
     extra = [("bin", S_IFDIR | 0o755, None, None),
              ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None),
+             ("bin/busybox", S_IFREG | 0o755, (REF / "busybox").read_bytes(), None),
+             ("bin/ps", S_IFLNK | 0o777, b"busybox", None),
              ("proc", S_IFDIR | 0o755, None, None),
              ("sys", S_IFDIR | 0o755, None, None)]
     ref = qemu("ref", initramfs(init, extra), 120)
@@ -1435,7 +1486,10 @@ def procfs():
         m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
         return m.group(1) if m else None
     rb, cb = body(ref), body(cand)
-    return [(rb is not None and "Z done" in rb, "Linux ran the program (harness self-check)", ref[-800:]),
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(ran(rb, 'Z done', 'PS-DONE'), "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "procfs output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 

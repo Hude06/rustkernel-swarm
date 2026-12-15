@@ -31,6 +31,11 @@ pub fn readlinkat(dirfd: i64, path_ptr: usize, buf: usize, bufsiz: i32) -> Resul
             vfs::resolve_noFollow(&p.root, &full, true)?
         };
         let i = inode.borrow();
+        if let Some(g) = i.gen {
+            if matches!(g, crate::fs::vfs::ProcGen::Exe(_) | crate::fs::vfs::ProcGen::Cwd(_) | crate::fs::vfs::ProcGen::Fd1(_)) {
+                return Ok(crate::fs::procfs::read_link(g).into_bytes());
+            }
+        }
         if !matches!(i.kind, InodeKind::Link) {
             return Err(EINVAL);
         }

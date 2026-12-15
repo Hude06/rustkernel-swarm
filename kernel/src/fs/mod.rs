@@ -14,6 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub mod net;
+pub mod procfs;
 pub mod socket;
 pub mod tty;
 pub mod vfs;
