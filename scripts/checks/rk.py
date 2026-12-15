@@ -1242,44 +1242,6 @@ def pthreads():
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
-def cmd_milestone(args):
-    name = args[0]
-    if name not in MILESTONES:
-        raise SystemExit(f"unknown milestone {name}; known: {', '.join(MILESTONES)}")
-    return tap(MILESTONES[name]())
-
-
-def cmd_coverage(_args):
-    """Prints JSON: syscalls in ref/syscall_64.tbl, which have a generator, which swarm.yaml excludes."""
-    names = []
-    for line in (ROOT / "ref" / "syscall_64.tbl").read_text().splitlines():
-        f = line.split()
-        if f and not line.startswith("#") and f[1] != "x32":
-            names.append(f[2])
-    gens = generators()
-    print(json.dumps({"syscalls": len(names), "with_generator": sorted(n for n in names if n in gens),
-                      "without": sorted(n for n in names if n not in gens)}))
-    return 0
-
-
-def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
-        return 2
-    cmd, args = sys.argv[1], sys.argv[2:]
-    fn = {"selftest": cmd_selftest, "diff-gen": cmd_diff_gen, "diff-run": cmd_diff_run, "diff": cmd_diff,
-          "milestone": cmd_milestone, "coverage": cmd_coverage, "boot": cmd_boot}.get(cmd)
-    if not fn:
-        print(__doc__)
-        return 2
-    try:
-        return fn(args)
-    finally:
-        shutil.rmtree(TMP, ignore_errors=True)
-
-
-if __name__ == "__main__":
-    sys.exit(main())
 def procfs_program(seed):
     """A C source for milestone procfs, generated from the seed. Reads
     /proc/self/* (comm, cmdline, stat state/threads, status Name/Uid/Gid/
