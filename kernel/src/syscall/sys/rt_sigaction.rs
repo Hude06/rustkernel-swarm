@@ -28,7 +28,6 @@ pub fn call(args: &Args) -> isize {
         if act != 0 {
             new.mask &= !UNBLOCKABLE;
             p.sig.actions[i] = new;
-            crate::println!("dbg sigaction: sig={} handler={:x} flags={:x} restorer={:x}", sig, new.handler, new.flags, new.restorer);
         }
         old
     });

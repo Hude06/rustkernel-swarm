@@ -173,7 +173,6 @@ fn deliver_to(kf: &mut UserFrame) -> bool {
         return false;
     };
     let (act, code, from, chld_pid, chld_status) = take(sig);
-    crate::println!("dbg deliver: sig={} flags={:x} code={} from={} handler={:x}", sig, act.flags, code, from, act.handler);
     if act.handler == SIG_IGN {
         return true;
     }
