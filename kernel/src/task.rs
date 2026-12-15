@@ -373,8 +373,13 @@ pub fn timer_tick() {
     let slice = unsafe { SLICE };
     if slice == 0 {
         unsafe { SLICE = SLICE_N };
-        if let Some(i) = pick_next() {
-            switch_to(i);
+        // Only preempt a runnable task: switching away from a task that is
+        // exiting (Zombie/Gone) would resume it later and hit the
+        // "never resumed" unreachable.
+        if current().state == State::Runnable {
+            if let Some(i) = pick_next() {
+                switch_to(i);
+            }
         }
     }
 }
