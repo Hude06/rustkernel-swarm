@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+pub mod at;
 pub mod errno;
 pub mod proc;
 pub mod sys;

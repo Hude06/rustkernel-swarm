@@ -68,6 +68,13 @@ _pvh_start:
     cmp ecx, 2048
     jne 3b
 
+    /* High-half direct map: PML4[256] (virtual 0xffff8000_00000000) also
+       points at boot_pdpt, so phys_to_virt() reaches any frame without the
+       identity map, which user mappings shadow while a user CR3 is live. */
+    mov eax, offset boot_pdpt
+    or eax, 3
+    mov dword ptr [boot_pml4 + 2048], eax
+
     mov eax, cr4
     or eax, (1 << 5) | (1 << 9) | (1 << 10)  /* PAE, OSFXSR, OSXMMEXCPT: SSE for user code */
     mov cr4, eax
