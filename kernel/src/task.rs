@@ -428,7 +428,7 @@ fn exec_path(path: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], depth: usize) -> 
     // Point of no return: switch to the new image.
     let t = current();
     vm.space().activate();
-    t.mem.exec_replace(vm, loaded.image_end);
+    t.mem.exec_replace(vm, loaded.image_end, path);
     crate::mm::vma::set_current_ptr(&mut t.mem.vm);
     for fd in t.files.fds.cloexec_fds() {
         t.files.fds.close(fd);

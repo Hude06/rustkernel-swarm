@@ -2,8 +2,9 @@
 //!
 //! `/init` runs as root, so the real gid is 0.
 
+use crate::proc;
 use crate::syscall::Args;
 
 pub fn call(_args: &Args) -> isize {
-    0
+    proc::with(|p| p.cred.gid) as isize
 }
