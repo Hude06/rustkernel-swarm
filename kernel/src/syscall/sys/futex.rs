@@ -114,6 +114,14 @@ fn apply_op(op: u32, target: u32, arg: u32) -> u32 {
     }
 }
 
+/// Wake up to `n` waiters at `addr` (used by CLONE_CHILD_CLEARTID exits too).
+pub fn wake_addr(uaddr: usize, n: usize) {
+    let pids = drain(uaddr, n);
+    for pid in &pids {
+        crate::task::futex_unblock(*pid);
+    }
+}
+
 /// Wake up to `n` waiters at `addr`, returning their pids (removed from the
 /// queue; the caller makes each runnable again).
 fn drain(addr: usize, n: usize) -> Vec<u32> {

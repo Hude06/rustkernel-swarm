@@ -1,8 +1,8 @@
 //! clone(2), x86-64 syscall 56. Linux: https://man7.org/linux/man-pages/man2/clone.2.html
 //!
-//! x86-64 argument order: flags, newsp, parent_tid, child_tid, tls. Only
-//! process creation (fork-like clones, as glibc's fork() issues) is
-//! supported; threads (CLONE_THREAD) are refused with EINVAL for now.
+//! x86-64 argument order: flags, newsp, parent_tid, child_tid, tls. Process
+//! creation (fork-like clones, as glibc's fork() issues) and threads
+//! (CLONE_VM|CLONE_THREAD, as glibc's pthread_create issues) are supported.
 
 use crate::syscall::Args;
 
