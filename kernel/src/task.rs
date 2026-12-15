@@ -49,6 +49,8 @@ pub struct Task {
     pub files: Box<crate::syscall::proc::Proc>,
     /// The path the running image was exec'd from.
     pub exe: String,
+    /// The argv of the current exec (Linux's `mm->arg_start`), for /proc/self/cmdline.
+    pub argv: Vec<Vec<u8>>,
     /// CLONE_CHILD_CLEARTID: zeroed when the task exits.
     pub clear_child_tid: usize,
     /// The signal sent to the parent when this task exits (clone(2)'s low
@@ -95,6 +97,65 @@ pub fn current() -> &'static mut Task {
 /// The running task's parent pid (0 for /init).
 pub fn current_ppid() -> u32 {
     current().ppid
+}
+
+/// A snapshot of the per-process fields /proc needs for `pid` (0 = current).
+/// Copied out so the caller can format without holding the task lock.
+pub struct ProcInfo {
+    pub pid: u32,
+    pub comm: [u8; 16],
+    pub argv: Vec<Vec<u8>>,
+    pub exe: String,
+    pub cwd: String,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
+    pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub fsuid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    pub fsgid: u32,
+    pub state: State,
+    pub nice: i64,
+}
+
+/// Snapshot the process `pid` (0 = the running task), or None if it is gone.
+pub fn proc_info(pid: u32) -> Option<ProcInfo> {
+    let target = if pid == 0 { current_pid() } else { pid };
+    // SAFETY: single CPU, no preemption during the snapshot.
+    unsafe {
+        let i = index_of(target)?;
+        let t = &tasks()[i];
+        Some(ProcInfo {
+            pid: t.pid,
+            comm: t.mem.comm,
+            argv: t.argv.clone(),
+            exe: t.exe.clone(),
+            cwd: t.files.cwd.clone(),
+            ppid: t.ppid,
+            pgid: t.mem.pgid,
+            sid: t.mem.sid,
+            uid: t.mem.cred.uid,
+            euid: t.mem.cred.euid,
+            suid: t.mem.cred.suid,
+            fsuid: t.mem.cred.fsuid,
+            gid: t.mem.cred.gid,
+            egid: t.mem.cred.egid,
+            sgid: t.mem.cred.sgid,
+            fsgid: t.mem.cred.fsgid,
+            state: t.state,
+            nice: t.mem.nice,
+        })
+    }
+}
+
+/// The pids of every live (not auto-reaped) task, in creation order.
+pub fn all_pids() -> Vec<u32> {
+    // SAFETY: single CPU.
+    unsafe { tasks().iter().filter(|t| !matches!(t.state, State::Gone)).map(|t| t.pid).collect() }
 }
 
 fn new_kstack() -> Box<[u128; KSTACK_WORDS]> {
@@ -173,6 +234,7 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         mem,
         files: Box::new(files),
         exe: String::from("/init"),
+        argv: alloc::vec![Vec::from("/init")],
         clear_child_tid: 0,
         exit_signal: SIGCHLD as i32,
     });
@@ -237,6 +299,7 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         mem,
         files,
         exe: parent.exe.clone(),
+        argv: parent.argv.clone(),
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
         exit_signal,
     });
@@ -606,6 +669,7 @@ fn exec_data(data: &[u8], name: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], dept
         t.files.fds.close(fd);
     }
     t.exe = String::from(name);
+    t.argv = argv;
     t.clear_child_tid = 0;
     t.fs_base = 0;
     asys::write_fs_base(0);

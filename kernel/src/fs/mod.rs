@@ -13,6 +13,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub mod procfs;
 pub mod socket;
 pub mod tty;
 pub mod vfs;
