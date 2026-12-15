@@ -244,7 +244,7 @@ extern "C" fn exception(f: &mut Frame) {
         };
         crate::task::exit_current(sig);
     }
-    // Compact raw report: vec rip cs ss rsp cr2.
+    // Compact raw report: vec rip cs ss rsp cr2 err.
     crate::serial::write_bytes(b"EXC ");
     let mut vals = [f.vector, f.rip, f.cs, f.ss, f.rsp, cr2(), f.error];
     for (i, v) in vals.iter().enumerate() {
