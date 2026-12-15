@@ -29,6 +29,8 @@ pub struct IpcNs {
     pub shms: alloc::vec::Vec<ShmSeg>,
     pub sems: alloc::vec::Vec<SemSet>,
     pub msgs: alloc::vec::Vec<MsgQ>,
+    /// POSIX message queues by name, sharing their EventSrc across fds.
+    pub mqs: alloc::vec::Vec<(alloc::string::String, alloc::rc::Rc<core::cell::RefCell<crate::fs::vfs::EventSrc>>)>,
     /// Last id handed out per class; ids are never reused (like Linux).
     pub next_shm: i32,
     pub next_sem: i32,
@@ -41,6 +43,7 @@ impl IpcNs {
             shms: alloc::vec::Vec::new(),
             sems: alloc::vec::Vec::new(),
             msgs: alloc::vec::Vec::new(),
+            mqs: alloc::vec::Vec::new(),
             next_shm: 0,
             next_sem: 0,
             next_msg: 0,

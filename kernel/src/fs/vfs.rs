@@ -650,6 +650,8 @@ pub enum EvKind {
     Timer,
     Inotify,
     Fanotify,
+    Mq,
+    Pidfd,
 }
 
 /// Shared state of an event-source fd: the eventfd counter (and its
@@ -664,6 +666,8 @@ pub struct EventSrc {
     pub next_wd: i32,
     /// Active inotify watch descriptors on this instance.
     pub wds: alloc::vec::Vec<i32>,
+    /// POSIX message-queue messages: (priority, text) in arrival order.
+    pub msgs: alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)>,
 }
 
 /// Linux's default pipe capacity.
@@ -724,7 +728,21 @@ impl OpenFile {
             dir_off: 0,
             pipe: None,
             pipe_end: None,
-            ev: Some(Rc::new(RefCell::new(EventSrc { kind, counter, sem, mask, next_wd: 1, wds: alloc::vec::Vec::new() }))),
+            ev: Some(Rc::new(RefCell::new(EventSrc { kind, counter, sem, mask, next_wd: 1, wds: alloc::vec::Vec::new(), msgs: alloc::vec::Vec::new() }))),
+            flock: 0,
+        }
+    }
+
+    /// An event-source fd sharing an existing EventSrc (POSIX message queues).
+    pub fn new_event_src(kind: EvKind, flags: u32, src: Rc<RefCell<EventSrc>>) -> Self {
+        OpenFile {
+            inode: null_inode(),
+            offset: 0,
+            flags: O_RDWR | (flags & (O_NONBLOCK | O_CLOEXEC)),
+            dir_off: 0,
+            pipe: None,
+            pipe_end: None,
+            ev: Some(src),
             flock: 0,
         }
     }
