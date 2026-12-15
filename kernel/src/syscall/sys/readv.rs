@@ -1,8 +1,10 @@
 //! readv(2), x86-64 syscall 19. Linux: https://man7.org/linux/man-pages/man2/readv.2.html
-//! Stub: returns -ENOSYS. Its parity item is `readv` (ref/sysfuzz/gen/readv.c, if listed).
+//!
+//! Reads into an array of iovecs. fd validity first, then the directory
+//! check, then the segments (a bad iov pointer -> EFAULT).
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::{sys::xvec_common, Args};
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    xvec_common::readv(args.a0 as i64, args.a1, args.a2)
 }

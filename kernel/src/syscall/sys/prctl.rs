@@ -21,6 +21,8 @@ const PR_SET_CHILD_SUBREAPER: usize = 36;
 const PR_GET_CHILD_SUBREAPER: usize = 37;
 const PR_SET_NO_NEW_PRIVS: usize = 38;
 const PR_GET_NO_NEW_PRIVS: usize = 39;
+const PR_SET_SECCOMP: usize = 22;
+const PR_GET_SECCOMP: usize = 21;
 
 fn put_int(ptr: usize, v: i32) -> isize {
     if uaccess::copy_to_user_typed(ptr, &v) != 0 {
@@ -93,6 +95,15 @@ pub fn call(args: &Args) -> isize {
                 return -EINVAL;
             }
             proc::with(|p| p.no_new_privs) as isize
+        }
+        // No seccomp filters are ever installed, so the mode is always
+        // SECCOMP_MODE_DISABLED (0); setting mode 0 keeps it disabled.
+        PR_GET_SECCOMP => 0,
+        PR_SET_SECCOMP => {
+            if a2 != 0 {
+                return -EINVAL;
+            }
+            0
         }
         _ => -EINVAL,
     }
