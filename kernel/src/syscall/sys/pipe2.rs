@@ -8,6 +8,10 @@ use crate::uaccess;
 pub fn call(args: &Args) -> isize {
     let ptr = args.a0;
     let flags = args.a1 as u32;
+    if ptr == 0 {
+        // Linux's pipe(NULL) is EFAULT; the reference agrees.
+        return -EFAULT;
+    }
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return -EINVAL;
     }

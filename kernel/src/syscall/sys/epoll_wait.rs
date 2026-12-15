@@ -1,78 +1,74 @@
 //! epoll_wait(2), x86-64 syscall 232. Linux: https://man7.org/linux/man-pages/man2/epoll_wait.2.html
-//! Single-tasked with a zero timeout in the generators: one scan of the watched
-//! list, no blocking. A watched fd with events==0 never reports, so the
-//! generators' pe_cev (all-zero events) yields 0, as the reference does.
+//!
+//! Waits for events on an epoll instance. The kernel is single-threaded and
+//! never blocks, so the timeout is not waited on: ready fds are reported at
+//! once, otherwise 0 is returned. Each reported event is 16 bytes: u32
+//! events, padding, u64 data.
 
-use crate::fs::vfs::{O_RDONLY, O_WRONLY, OpenFile};
+use alloc::rc::Rc;
+use alloc::vec;
+use core::cell::RefCell;
+
 use crate::syscall::errno::*;
 use crate::syscall::{proc, Args};
 use crate::uaccess;
 
-const EPOLLIN: u32 = 0x001;
-const EPOLLOUT: u32 = 0x004;
-
-/// The revents for one watched fd given its events mask and open description.
-pub fn revents_of(of: &OpenFile, events: u32) -> u32 {
-    let mut rev = 0u32;
-    if let Some(pipe) = &of.pipe {
-        let pb = pipe.borrow();
-        if of.flags & 3 == O_RDONLY {
-            if !pb.buf.is_empty() {
-                rev |= EPOLLIN;
-            }
-        } else {
-            rev |= EPOLLOUT;
-        }
-    } else {
-        if of.flags & 3 != O_WRONLY && events & EPOLLIN != 0 {
-            rev |= EPOLLIN;
-        }
-        if of.flags & 3 != O_RDONLY && events & EPOLLOUT != 0 {
-            rev |= EPOLLOUT;
-        }
+/// Resolve epfd to its epoll instance, or the error Linux would return.
+pub fn epoll_of(epfd: i32) -> Result<Rc<RefCell<crate::fs::vfs::Epoll>>, isize> {
+    let u = match proc::with(|p| proc::fd_of(p, epfd as i64)) {
+        Ok(u) => u,
+        Err(e) => return Err(-e),
+    };
+    match proc::with(|p| p.fds.get(u).and_then(|of| of.ep.clone())) {
+        Some(ep) => Ok(ep),
+        None => Err(-ENOTDIR),
     }
-    rev
 }
 
-/// One epoll wait against `epfd`; writes up to `max` epoll_events. Returns the
-/// count or a negative errno. `epfd` must be an epoll fd.
-pub fn wait(epfd: u32, ev_ptr: usize, max: usize) -> isize {
-    let ep_of = match proc::with(|p| p.fds.get(epfd).cloned()) {
-        Some(of) => of,
-        None => return -EBADF,
-    };
-    let ep = match ep_of.epoll {
-        Some(e) => e,
-        None => return -ENOTSOCK,
-    };
-    let watched = ep.borrow().watched.clone();
-    let mut out = alloc::vec![0u8; max * 16];
-    let mut count = 0usize;
-    for &(fd, events) in watched.iter() {
-        if count >= max {
-            break;
-        }
-        let of = match proc::with(|p| p.fds.get(fd).cloned()) {
-            Some(of) => of,
-            None => continue, // watched fd closed: skip
-        };
-        let rev = revents_of(&of, events);
-        if rev == 0 {
-            continue;
-        }
-        let off = count * 16;
-        // epoll_event: data (8 bytes, the fd) then events (4 bytes).
-        out[off..off + 8].copy_from_slice(&(fd as u64).to_ne_bytes());
-        out[off + 8..off + 12].copy_from_slice(&rev.to_ne_bytes());
-        count += 1;
+/// The shared body of epoll_wait, epoll_pwait and epoll_pwait2.
+pub fn wait(epfd: i32, evp: usize, maxevents: i32) -> isize {
+    if maxevents <= 0 {
+        return -EINVAL;
     }
-    let r = uaccess::copy_to_user(ev_ptr, out.as_ptr(), out.len());
-    if r != 0 {
-        return r;
+    let ep = match epoll_of(epfd) {
+        Ok(ep) => ep,
+        Err(e) => return e,
+    };
+    let mut out = vec![0u8; maxevents as usize * 16];
+    let mut n = 0usize;
+    {
+        let ep = ep.borrow();
+        for it in ep.items.iter() {
+            if n == maxevents as usize {
+                break;
+            }
+            let rev = proc::with(|p| match proc::fd_of(p, it.fd as i64) {
+                Ok(u) => match p.fds.get(u) {
+                    Some(of) => super::poll::events_of(of, it.events as i16) as u32,
+                    None => 0,
+                },
+                Err(_) => 0,
+            }) & it.events;
+            if rev == 0 {
+                continue;
+            }
+            let off = n * 16;
+            let eb = rev.to_ne_bytes();
+            out[off] = eb[0];
+            out[off + 1] = eb[1];
+            out[off + 2] = eb[2];
+            out[off + 3] = eb[3];
+            let db = it.data.to_ne_bytes();
+            out[off + 8..off + 16].copy_from_slice(&db);
+            n += 1;
+        }
     }
-    count as isize
+    if uaccess::copy_to_user(evp, out.as_ptr(), out.len()) != 0 {
+        return -EFAULT;
+    }
+    n as isize
 }
 
 pub fn call(args: &Args) -> isize {
-    wait(args.a0 as u32, args.a1, args.a2 as usize)
+    wait(args.a0 as i32, args.a1 as usize, args.a2 as i32)
 }

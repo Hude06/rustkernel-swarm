@@ -41,6 +41,7 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_DIRECTORY: u32 = 0o200000;
 pub const O_NOFOLLOW: u32 = 0o400000;
 pub const O_LARGEFILE: u32 = 0o100000;
+pub const O_PATH: u32 = 0o10000000;
 
 /// A character device the VFS knows how to read and write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +71,12 @@ pub enum InodeKind {
     File,
     Dir,
     Chr(CharDev),
+    /// A block device node (major, minor).
+    Blk(u32, u32),
+    /// A FIFO (named pipe) node.
+    Fifo,
+    /// A socket node.
+    Sock,
     /// A symbolic link; `data` holds the target.
     Link,
 }
@@ -631,13 +638,25 @@ pub struct OpenFile {
     /// Set for event-source fds (eventfd, signalfd, timerfd, inotify,
     /// fanotify).
     pub ev: Option<Rc<RefCell<EventSrc>>>,
+    /// Set for epoll fds: the list of watched fds and their events.
+    pub ep: Option<Rc<RefCell<Epoll>>>,
+    /// Set for socket fds (AF_UNIX).
+    pub sock: Option<super::socket::SockRef>,
     /// This description's flock state: 0 = unlocked, else the lock type
     /// (LOCK_SH 1 or LOCK_EX 2). flock is per open file description.
     pub flock: u32,
-    /// Set for socket fds (AF_UNIX).
-    pub sock: Option<super::socket::SockRef>,
-    /// Set for epoll fds.
-    pub epoll: Option<Rc<RefCell<super::socket::Epoll>>>,
+}
+
+/// One watched fd of an epoll instance.
+pub struct EpollItem {
+    pub fd: i32,
+    pub events: u32,
+    pub data: u64,
+}
+
+/// An epoll instance: the fds registered with epoll_ctl(2).
+pub struct Epoll {
+    pub items: alloc::vec::Vec<EpollItem>,
 }
 
 /// The kinds of event-source fd.
@@ -648,6 +667,8 @@ pub enum EvKind {
     Timer,
     Inotify,
     Fanotify,
+    Mq,
+    Pidfd,
 }
 
 /// Shared state of an event-source fd: the eventfd counter (and its
@@ -662,6 +683,8 @@ pub struct EventSrc {
     pub next_wd: i32,
     /// Active inotify watch descriptors on this instance.
     pub wds: alloc::vec::Vec<i32>,
+    /// POSIX message-queue messages: (priority, text) in arrival order.
+    pub msgs: alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)>,
 }
 
 /// Linux's default pipe capacity.
@@ -680,8 +703,8 @@ impl Pipe {
         let r = Rc::new(());
         let w = Rc::new(());
         let pipe = Rc::new(RefCell::new(Pipe { buf: Vec::new(), read_end: Rc::downgrade(&r), write_end: Rc::downgrade(&w) }));
-        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r), ev: None, flock: 0, sock: None, epoll: None };
-        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w), ev: None, flock: 0, sock: None, epoll: None };
+        let rf = OpenFile { inode: null_inode(), offset: 0, flags: O_RDONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe.clone()), pipe_end: Some(r), ev: None, ep: None, sock: None, flock: 0 };
+        let wf = OpenFile { inode: null_inode(), offset: 0, flags: O_WRONLY | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(w), ev: None, ep: None, sock: None, flock: 0 };
         (rf, wf)
     }
     /// Fds open on the read end.
@@ -705,14 +728,14 @@ impl OpenFile {
             pipe: self.pipe.clone(),
             pipe_end: self.pipe_end.clone(),
             ev: self.ev.clone(),
-            flock: self.flock,
+            ep: self.ep.clone(),
             sock: self.sock.clone(),
-            epoll: self.epoll.clone(),
+            flock: self.flock,
         }
     }
 
     pub fn new(inode: InodeRef, flags: u32) -> Self {
-        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None, flock: 0, sock: None, epoll: None }
+        OpenFile { inode, offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None, ep: None, sock: None, flock: 0 }
     }
 
     /// An event-source fd (eventfd and friends), readable and writable.
@@ -724,27 +747,54 @@ impl OpenFile {
             dir_off: 0,
             pipe: None,
             pipe_end: None,
-            ev: Some(Rc::new(RefCell::new(EventSrc { kind, counter, sem, mask, next_wd: 1, wds: alloc::vec::Vec::new() }))),
-            flock: 0,
+            ev: Some(Rc::new(RefCell::new(EventSrc { kind, counter, sem, mask, next_wd: 1, wds: alloc::vec::Vec::new(), msgs: alloc::vec::Vec::new() }))),
+            ep: None,
             sock: None,
-            epoll: None,
+            flock: 0,
+        }
+    }
+
+    /// An event-source fd sharing an existing EventSrc (POSIX message queues).
+    pub fn new_event_src(kind: EvKind, flags: u32, src: Rc<RefCell<EventSrc>>) -> Self {
+        OpenFile {
+            inode: null_inode(),
+            offset: 0,
+            flags: O_RDWR | (flags & (O_NONBLOCK | O_CLOEXEC)),
+            dir_off: 0,
+            pipe: None,
+            pipe_end: None,
+            ev: Some(src),
+            ep: None,
+            sock: None,
+            flock: 0,
+        }
+    }
+
+    /// An epoll instance fd (epoll_create1), holding its watch list.
+    pub fn new_epoll(flags: u32) -> Self {
+        OpenFile {
+            inode: null_inode(),
+            offset: 0,
+            flags: O_RDWR | (flags & (O_NONBLOCK | O_CLOEXEC)),
+            dir_off: 0,
+            pipe: None,
+            pipe_end: None,
+            ev: None,
+            ep: Some(Rc::new(RefCell::new(Epoll { items: alloc::vec::Vec::new() }))),
+            sock: None,
+            flock: 0,
         }
     }
 
     /// A socket fd: the shared socket plus open flags.
     pub fn sock_of(sock: super::socket::SockRef, flags: u32) -> Self {
-        OpenFile { inode: null_inode(), offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None, flock: 0, sock: Some(sock), epoll: None }
+        OpenFile { inode: null_inode(), offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None, ep: None, sock: Some(sock), flock: 0 }
     }
 
-    /// An epoll fd: the watched-fd list plus open flags.
-    pub fn epoll_of(ep: super::socket::Epoll, flags: u32) -> Self {
-        OpenFile { inode: null_inode(), offset: 0, flags, dir_off: 0, pipe: None, pipe_end: None, ev: None, flock: 0, sock: None, epoll: Some(Rc::new(RefCell::new(ep))) }
-    }
-
-    fn writable(&self) -> bool {
+    pub fn writable(&self) -> bool {
         self.flags & 3 != O_RDONLY
     }
-    fn readable(&self) -> bool {
+    pub fn readable(&self) -> bool {
         self.flags & 3 != O_WRONLY
     }
 
@@ -759,6 +809,7 @@ impl OpenFile {
             InodeKind::Chr(CharDev::Null) => Ok(0),
             InodeKind::Chr(CharDev::Console) => Ok(0), // no input yet
             InodeKind::Chr(CharDev::Raw(..)) => Err(ENXIO),
+            InodeKind::Fifo | InodeKind::Blk(..) | InodeKind::Sock => Ok(0),
             _ => Err(ENOTDIR),
         }
     }
@@ -771,6 +822,7 @@ impl OpenFile {
             }
             InodeKind::Chr(CharDev::Null) | InodeKind::Chr(CharDev::Zero) => Ok(buf.len()),
             InodeKind::Chr(CharDev::Raw(..)) => Err(ENXIO),
+            InodeKind::Fifo | InodeKind::Blk(..) | InodeKind::Sock => Ok(buf.len()),
             _ => Err(ENOTDIR),
         }
     }
@@ -944,7 +996,7 @@ impl WriteFile for OpenFile {
 
 impl SeekFile for OpenFile {
     fn seek(&mut self, pos: SeekFrom) -> Result<usize, isize> {
-        if self.pipe.is_some() || self.ev.is_some() || self.sock.is_some() || self.epoll.is_some() {
+        if self.pipe.is_some() || self.ev.is_some() || self.sock.is_some() || self.ep.is_some() {
             return Err(ESPIPE);
         }
         let len = self.inode.borrow().data.len();

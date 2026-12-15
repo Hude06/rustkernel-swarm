@@ -13,6 +13,7 @@ mod arch;
 mod boot;
 mod exec;
 mod fs;
+mod ipc;
 mod mm;
 mod proc;
 mod serial;
