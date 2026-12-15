@@ -2,8 +2,9 @@
 //!
 //! `/init` runs as root, so the effective uid is 0.
 
+use crate::proc;
 use crate::syscall::Args;
 
 pub fn call(_args: &Args) -> isize {
-    0
+    proc::with(|p| p.cred.euid) as isize
 }

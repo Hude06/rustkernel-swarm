@@ -51,6 +51,29 @@ pub struct Proc {
     pub child_subreaper: bool,
     pub pdeathsig: u32,
     pub keepcaps: bool,
+    /// User and group ids.
+    pub cred: Cred,
+}
+
+/// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
+/// euid to non-zero drops them, as Linux does without keepcaps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cred {
+    pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub fsuid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    pub fsgid: u32,
+}
+
+impl Cred {
+    /// CAP_SETUID / CAP_SETGID / CAP_DAC_OVERRIDE: held by euid 0.
+    pub fn privileged(&self) -> bool {
+        self.euid == 0
+    }
 }
 
 pub const RLIM_NLIMITS: usize = 16;
@@ -125,6 +148,7 @@ pub fn init(aspace: AddressSpace, brk: usize) {
         child_subreaper: false,
         pdeathsig: 0,
         keepcaps: false,
+        cred: Cred::default(),
     }));
     // SAFETY: single-threaded; installed once by `run_init` before user mode.
     unsafe { PROC = Some(p) };
