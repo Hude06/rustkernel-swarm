@@ -1614,9 +1614,12 @@ def preempt_timer():
 
 def virtio_blk_ext2_program(seed):
     """A C source for milestone virtio-blk-ext2. Loads the ext4/virtio-blk
-    modules from the initramfs, mknods /dev/vda, mounts it ext4 at /mnt, walks
-    the tree printing a stable FNV-1a hash of every file, writes and reads back
-    a marker, then syncs and unmounts. Only deterministic values are printed."""
+    modules from the initramfs (silently, before the compared body), mknods
+    /dev/vda, mounts it ext4 at /mnt, runs a seeded write workload (nested
+    mkdirs, an indirect-block file, a double-indirect file, an append, a cross
+    directory rename, an unlink+rmdir, a truncate, a marker), walks the tree
+    printing a stable FNV-1a hash of every file, then syncs and unmounts. Only
+    deterministic values are printed."""
     return f'''#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1635,6 +1638,12 @@ static unsigned long long fnv(const unsigned char *p, size_t n) {{
     unsigned long long h = 0xcbf29ce484222325ULL;
     for (size_t i = 0; i < n; i++) {{ h ^= p[i]; h *= 0x100000001b3ULL; }}
     return h;
+}}
+
+static unsigned long long rs;
+static unsigned char rnd(void) {{
+    rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (unsigned char)(rs >> 33);
 }}
 
 static int insmod(const char *path) {{
@@ -1689,21 +1698,84 @@ static void walk(const char *dir, const char *rel) {{
     free(names);
 }}
 
+static int write_file(const char *path, int size) {{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return fd;
+    static unsigned char buf[4096];
+    int left = size;
+    while (left > 0) {{
+        int n = left < (int)sizeof buf ? left : (int)sizeof buf;
+        for (int i = 0; i < n; i++) buf[i] = rnd();
+        ssize_t w = write(fd, buf, n);
+        if (w <= 0) {{ close(fd); return -1; }}
+        left -= (int)w;
+    }}
+    close(fd);
+    return 0;
+}}
+
 int main(void) {{
-    printf("@@prog\\n");
     mount("proc", "/proc", "proc", 0, NULL);
     const char *mods[] = {{"crc16", "libcrc32c", "crc32c_generic", "mbcache", "jbd2", "ext4", "virtio_blk"}};
     for (int i = 0; i < 7; i++) {{
         char p[64]; snprintf(p, sizeof p, "/lib/%s.ko", mods[i]);
-        printf("insmod %s %d\\n", mods[i], insmod(p));
+        insmod(p);  /* results are not compared: rustkernel may answer ENOSYS */
     }}
     unlink("/dev/vda");
-    int mr = mknod("/dev/vda", S_IFBLK | 0600, makedev(254, 0));
-    printf("mknod %d\\n", mr);
+    mknod("/dev/vda", S_IFBLK | 0600, makedev(254, 0));
+    printf("@@prog\\n");
     int mo = mount("/dev/vda", "/mnt", "ext4", 0, NULL);
     printf("mount %d\\n", mo);
     if (mo == 0) {{
+        rs = (unsigned long long)SEED * 2862933555777941757ULL + 3037000493ULL;
         walk("/mnt", "");
+        /* Unlink the file inside the seeded subdirectory, then rmdir it,
+         * before creating anything of our own. */
+        DIR *sd = opendir("/mnt");
+        char sub[64] = {{0}};
+        if (sd) {{
+            struct dirent *e;
+            while ((e = readdir(sd))) {{
+                struct stat st;
+                char p[128]; snprintf(p, sizeof p, "/mnt/%s", e->d_name);
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || stat(p, &st) || !S_ISDIR(st.st_mode))
+                    continue;
+                if (st.st_nlink > 2) continue;  /* only the seeded subdir has one child */
+                snprintf(sub, sizeof sub, "%s", e->d_name);
+                break;
+            }}
+            closedir(sd);
+        }}
+        if (sub[0]) {{
+            char sp[192]; snprintf(sp, sizeof sp, "/mnt/%s", sub);
+            DIR *d2 = opendir(sp);
+            struct dirent *e2;
+            char victim[64] = {{0}};
+            while (d2 && (e2 = readdir(d2)))
+                if (strcmp(e2->d_name, ".") && strcmp(e2->d_name, "..")) {{ snprintf(victim, sizeof victim, "%s", e2->d_name); break; }}
+            if (d2) closedir(d2);
+            if (victim[0]) {{
+                char vp[256]; snprintf(vp, sizeof vp, "%s/%s", sp, victim);
+                printf("unlink %d\\n", unlink(vp));
+                printf("rmdir %d\\n", rmdir(sp));
+            }}
+        }}
+        /* Seeded sizes: one file over 12 blocks (single indirect), one over
+         * 268 blocks (double indirect at 1 KiB blocks). */
+        int sz_ind = 12 * 1024 + 1 + (rnd() << 8 | rnd());
+        int sz_big = 269 * 1024 + (rnd() << 8 | rnd());
+        printf("mkdir w1 %d\\n", mkdir("/mnt/w1", 0755));
+        printf("mkdir w1/w2 %d\\n", mkdir("/mnt/w1/w2", 0755));
+        printf("mkdir w1/w2/w3 %d\\n", mkdir("/mnt/w1/w2/w3", 0755));
+        printf("write indirect %d (%d bytes)\\n", write_file("/mnt/w1/indirect.bin", sz_ind), sz_ind);
+        printf("write big %d (%d bytes)\\n", write_file("/mnt/w1/big.bin", sz_big), sz_big);
+        int fa = open("/mnt/alpha.txt", O_WRONLY | O_APPEND);
+        static unsigned char ap[512];
+        for (int i = 0; i < 512; i++) ap[i] = rnd();
+        printf("append %d\\n", fa >= 0 && write(fa, ap, sizeof ap) == 512 ? 0 : -1);
+        if (fa >= 0) close(fa);
+        printf("rename %d\\n", rename("/mnt/gamma.dat", "/mnt/w1/w2/renamed.log"));
+        printf("truncate %d\\n", truncate("/mnt/beta.bin", 64 + rnd() % 256));
         int fd = open("/mnt/marker", O_WRONLY | O_TRUNC, 0644);
         if (fd >= 0) {{
             char m[64]; int n = snprintf(m, sizeof m, "rustkernel virtio-blk-ext2 seed %d\\n", SEED);
@@ -1714,6 +1786,7 @@ int main(void) {{
         char rb[128]; ssize_t k = fd2 >= 0 ? read(fd2, rb, sizeof rb - 1) : -1;
         if (fd2 >= 0) {{ rb[k > 0 ? k : 0] = 0; close(fd2); }} else rb[0] = 0;
         printf("marker-read %s\\n", rb);
+        walk("/mnt", "");
         sync();
         printf("umount %d\\n", umount("/mnt"));
     }}
@@ -1726,10 +1799,13 @@ int main(void) {{
 
 @milestone
 def virtio_blk_ext2():
-    """A seeded ext2/4 image on a virtio-blk disk: the kernel loads the ext4 and
-    virtio-blk modules, mounts the image and reproduces Linux's tree walk and
-    marker round-trip byte for byte. Needs init_module, mknod, virtio-blk and
-    ext4 mount support."""
+    """A seeded ext2 image (1 KiB blocks) on a virtio-blk disk: the kernel
+    loads the ext4 and virtio-blk modules, mounts the image, runs a seeded
+    write workload (nested mkdirs, single- and double-indirect files, append,
+    cross-directory rename, unlink+rmdir, truncate, marker) and reproduces
+    Linux's tree walks byte for byte. After each VM exits the harness parses
+    both disk images and compares the resulting trees. Needs init_module,
+    mknod, virtio-blk and ext4 mount support."""
     seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
     src = virtio_blk_ext2_program(seed)
     prog = TMP / "vbe-prog"
@@ -1761,9 +1837,13 @@ def virtio_blk_ext2():
         m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
         return m.group(1) if m else None
     rb, cb = body(ref), body(cand)
+    ref_tree = ext2fs.tree(str(disk_ref))
+    cand_tree = ext2fs.tree(str(disk_cand))
     return [(rb is not None and "Z done" in rb, "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "virtio-blk ext2 output matches Linux byte for byte",
-             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}"),
+            (ref_tree and ref_tree == cand_tree, "disk images match after the guest writes (name, mode, size, content hash)",
+             f"--- ref disk\n{ref_tree}\n--- cand disk\n{cand_tree}")]
 
 
 def cmd_milestone(args):

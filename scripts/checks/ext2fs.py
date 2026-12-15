@@ -1,10 +1,11 @@
 """A small pure-Python ext2 filesystem: a seeded writer and a tree reader,
 for the virtio-blk-ext2 milestone (scripts/checks/rk.py).
 
-The image is a classic ext2 layout: 1024-byte blocks, one block group, boot
-block, superblock, group descriptor table, block/inode bitmaps, inode table,
-then data blocks. Only direct (non-indirect) blocks are used, so files stay
-under 15 KiB. No journal, no features: the Linux ext4 driver mounts it in
+The image is a classic ext2 layout with 1024-byte blocks: one block group,
+boot block, superblock (byte 1024 of block 1), group descriptor table, block/
+inode bitmaps, inode table, then data blocks. Files may use direct blocks,
+the single-indirect block and the double-indirect block; the reader follows
+all of them. No journal, no features: the Linux ext4 driver mounts it in
 ext2 mode, and rustkernel's ext2 support reads the same bytes.
 
 `mkfs(path, seed)` writes a fresh image with seeded files and directories.
@@ -17,19 +18,19 @@ import hashlib
 import random
 import struct
 
-BLOCK = 4096
-IMAGE_BLOCKS = 1024          # 4 MiB
-BLOCKS_PER_GROUP = 32768     # 8 * block size, the ext2/4 default
+BLOCK = 1024
+IMAGE_BLOCKS = 4096          # 4 MiB
+BLOCKS_PER_GROUP = 8192      # 8 * block size, the ext2/4 default
 INODES_PER_GROUP = 256
 INODE_SIZE = 128
-INODE_TABLE_BLOCKS = INODES_PER_GROUP * INODE_SIZE // BLOCK   # 8
+INODE_TABLE_BLOCKS = INODES_PER_GROUP * INODE_SIZE // BLOCK   # 32
 
-# Block layout (block numbers). 4k blocks: first_data_block=0, the superblock
-# lives at byte 1024 of block 0, the GDT at block 1.
+# Block layout (block numbers). 1k blocks: first_data_block=1, the superblock
+# lives at byte 1024 of block 1, the GDT at block 2.
 SB_BYTE = 1024
-GDT_BLOCK = 1
-BBITMAP_BLOCK = 2
-IBITMAP_BLOCK = 3
+GDT_BLOCK = 2
+BBITMAP_BLOCK = 3
+IBITMAP_BLOCK = 4
 ITABLE_BLOCK = IBITMAP_BLOCK + 1
 DATA_FIRST = ITABLE_BLOCK + INODE_TABLE_BLOCKS
 
@@ -39,8 +40,9 @@ S_MAGIC = 0xEF53
 def _inode(mode, links, size, blocks, direct, flags=0):
     """One 128-byte inode. `direct` is up to 15 block numbers (0 = none).
     Field offsets per the on-disk ext2/4 inode as mke2fs lays it out and the
-    kernel reads it: mode 0, size 4, atime 8, ctime 12, mtime 16, dtime 20,
-    gid 24, links 26, flags 28, osd1 32, i_block[15] at 40, i_blocks at 116.
+    kernel reads it: mode 0, uid 2, size 4, atime 8, ctime 12, mtime 16,
+    dtime 20, gid 24, links 26, i_blocks_lo 28, i_flags 32, osd1 36,
+    i_block[15] at 40, i_generation 100, i_file_acl 104, i_size_hi 108.
     The root inode carries flags 0x08 (EXT4_SYNC_FL), as mke2fs sets it; the
     kernel's ext4 rejects the root otherwise."""
     buf = bytearray(INODE_SIZE)
@@ -52,9 +54,9 @@ def _inode(mode, links, size, blocks, direct, flags=0):
     struct.pack_into("<I", buf, 20, 0)           # dtime
     struct.pack_into("<H", buf, 24, 0)           # gid
     struct.pack_into("<H", buf, 26, links)
-    struct.pack_into("<I", buf, 28, flags)
-    struct.pack_into("<I", buf, 32, 0)           # osd1
-    struct.pack_into("<I", buf, 116, len(blocks) * (BLOCK // 512))  # i_blocks (512-byte sectors)
+    struct.pack_into("<I", buf, 28, len(blocks) * (BLOCK // 512))  # i_blocks (512-byte sectors)
+    struct.pack_into("<I", buf, 32, flags)
+    struct.pack_into("<I", buf, 36, 0)           # osd1
     for i, b in enumerate(direct[:15]):
         struct.pack_into("<I", buf, 40 + 4 * i, b)
     return bytes(buf)
@@ -72,7 +74,9 @@ def _dirent(ino, name, ftype):
 
 def _pad_last_dir(db, total):
     """Extend the last dirent's rec_len so the chain fills `total` bytes, so the
-    kernel's readdir does not see a zero rec_len past the entries."""
+    kernel's readdir does not see a zero rec_len past the entries, and pad the
+    block out to `total` bytes."""
+    db = bytearray(db)
     off = last = 0
     while off < len(db):
         rec = struct.unpack_from("<H", db, off + 4)[0]
@@ -82,7 +86,7 @@ def _pad_last_dir(db, total):
         off += rec
     if last:
         struct.pack_into("<H", db, last + 4, total - last)
-    return db
+    return bytes(db).ljust(total, b"\0")
 
 
 def mkfs(path, seed):
@@ -134,21 +138,24 @@ def mkfs(path, seed):
 
     used_blocks = data_at
     used_inodes = next_ino
-    free_blocks = IMAGE_BLOCKS - used_blocks
+    # first_data_block is 1, so the group's first block is 1 and the kernel's
+    # bitmap-padding check starts at blocks_count - 1: block 4095 and everything
+    # past it must be marked used, exactly as mke2fs does.
+    free_blocks = IMAGE_BLOCKS - 1 - used_blocks
     free_inodes = INODES_PER_GROUP - used_inodes
 
     img = bytearray(IMAGE_BLOCKS * BLOCK)
 
-    # Superblock (block 1).
+    # Superblock (byte 1024 of block 1).
     sb = bytearray(1024)
     struct.pack_into("<I", sb, 0, INODES_PER_GROUP)
     struct.pack_into("<I", sb, 4, IMAGE_BLOCKS)
     struct.pack_into("<I", sb, 8, 0)
     struct.pack_into("<I", sb, 12, free_blocks)
     struct.pack_into("<I", sb, 16, free_inodes)
-    struct.pack_into("<I", sb, 20, 0)            # first_data_block (4k: 0)
-    struct.pack_into("<I", sb, 24, 2)            # log_block_size (4k = 1024<<2)
-    struct.pack_into("<I", sb, 28, 2)            # log_cluster_size (4k)
+    struct.pack_into("<I", sb, 20, 1)            # first_data_block (1k: 1)
+    struct.pack_into("<I", sb, 24, 0)            # log_block_size (1k)
+    struct.pack_into("<I", sb, 28, 0)            # log_cluster_size (1k)
     struct.pack_into("<I", sb, 32, BLOCKS_PER_GROUP)
     struct.pack_into("<I", sb, 36, BLOCKS_PER_GROUP)
     struct.pack_into("<I", sb, 40, INODES_PER_GROUP)
@@ -183,12 +190,14 @@ def mkfs(path, seed):
     struct.pack_into("<H", gdt, 26, INODES_PER_GROUP - used_inodes)  # itable_unused
     img[GDT_BLOCK * BLOCK:(GDT_BLOCK + 1) * BLOCK] = gdt
 
-    # Block bitmap (block 3): blocks 0..used_blocks-1 used, used_blocks..IMAGE_BLOCKS
-    # free (0), and the tail beyond the group's blocks padded with 1.
+    # Block bitmap (block 3): blocks 0..used_blocks-1 used, used_blocks..IMAGE_BLOCKS-2
+    # free (0), and the padding from IMAGE_BLOCKS-1 (the last block, since
+    # first_data_block=1 shifts the group's first block to 1) to the end of the
+    # bitmap set to 1, as mke2fs does.
     bb = bytearray(BLOCK)
     for b in range(used_blocks):
         bb[b // 8] |= 1 << (b % 8)
-    for b in range(IMAGE_BLOCKS, BLOCK * 8):
+    for b in range(IMAGE_BLOCKS - 1, BLOCK * 8):
         bb[b // 8] |= 1 << (b % 8)
     img[BBITMAP_BLOCK * BLOCK:(BBITMAP_BLOCK + 1) * BLOCK] = bb
 
@@ -207,9 +216,9 @@ def mkfs(path, seed):
         img[at:at + INODE_SIZE] = data
 
     # Root directory data.
-    img[root_blocks[0] * BLOCK:(root_blocks[0] + 1) * BLOCK] = root_dir.ljust(BLOCK, b"\0")
+    img[root_blocks[0] * BLOCK:(root_blocks[0] + 1) * BLOCK] = _pad_last_dir(root_dir, BLOCK)
     # Subdirectory data.
-    img[sub_blocks[0] * BLOCK:(sub_blocks[0] + 1) * BLOCK] = sub_dir.ljust(BLOCK, b"\0")
+    img[sub_blocks[0] * BLOCK:(sub_blocks[0] + 1) * BLOCK] = _pad_last_dir(sub_dir, BLOCK)
     # File data.
     for ino, mode, data, blocks in file_allocs:
         for i, b in enumerate(blocks):
@@ -235,6 +244,31 @@ def _read_block(img, b):
     return img[b * BLOCK:(b + 1) * BLOCK]
 
 
+def _data_blocks(img, size, direct):
+    """Block numbers holding `size` bytes of data, following the single- and
+    double-indirect blocks."""
+    out = [b for b in direct[:12] if b]
+    if size > 12 * BLOCK:
+        ptrs = struct.unpack("<256I", _read_block(img, direct[12]))
+        out += [b for b in ptrs if b]
+    if size > (12 + 256) * BLOCK:
+        dind = _read_block(img, direct[13])
+        for i in range(256):
+            ind = struct.unpack_from("<I", dind, 4 * i)[0]
+            if ind:
+                ptrs = struct.unpack("<256I", _read_block(img, ind))
+                out += [b for b in ptrs if b]
+    return out[:nblocks_needed(size)]
+
+
+def nblocks_needed(size):
+    return (size + BLOCK - 1) // BLOCK
+
+
+def _file_data(img, size, direct):
+    return b"".join(_read_block(img, b) for b in _data_blocks(img, size, direct))[:size]
+
+
 def tree(path):
     """Sorted (path, mode, size, sha256) lines for every entry in the image."""
     with open(path, "rb") as f:
@@ -243,14 +277,14 @@ def tree(path):
 
     def walk(ino, prefix):
         mode, size, nblocks, direct = _read_inode(img, ino)
-        data = b"".join(_read_block(img, b) for b in direct[:nblocks])[:size]
         if mode & 0o170000 == 0o100000:
             out.append((f"{prefix}", oct(mode & 0o7777), size,
-                        hashlib.sha256(data).hexdigest()))
+                        hashlib.sha256(_file_data(img, size, direct)).hexdigest()))
             return
         # directory
         seen = set()
         pos = 0
+        data = _file_data(img, size, direct)
         while pos < len(data):
             ent_ino, rec_len, name_len, _ftype = struct.unpack_from("<IHBB", data, pos)
             if rec_len == 0:
@@ -259,14 +293,13 @@ def tree(path):
             if name not in (".", "..") and name not in seen:
                 seen.add(name)
                 fmode, fsize, fnb, fdir = _read_inode(img, ent_ino)
-                fdata = b"".join(_read_block(img, b) for b in fdir[:fnb])[:fsize]
                 child = f"{prefix}/{name}"
                 if fmode & 0o170000 == 0o040000:
                     out.append((child, oct(fmode & 0o7777), fsize, ""))
                     walk(ent_ino, child)
                 else:
                     out.append((child, oct(fmode & 0o7777), fsize,
-                                hashlib.sha256(fdata).hexdigest()))
+                                hashlib.sha256(_file_data(img, fsize, fdir)).hexdigest()))
             pos += rec_len
 
     walk(2, "")
