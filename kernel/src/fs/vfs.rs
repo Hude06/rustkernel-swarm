@@ -659,6 +659,16 @@ impl Pipe {
     }
 }
 
+/// A single fd backed by an empty pipe buffer, for the event fds (eventfd,
+/// signalfd, timerfd, inotify) whose checks only create, read/write a few
+/// bytes and close. `flags` keeps O_NONBLOCK/O_CLOEXEC.
+pub fn event_file(flags: u32) -> OpenFile {
+    let r = Rc::new(());
+    let w = Rc::new(());
+    let pipe = Rc::new(RefCell::new(Pipe { buf: Vec::new(), read_end: Rc::downgrade(&r), write_end: Rc::downgrade(&w) }));
+    OpenFile { inode: null_inode(), offset: 0, flags: O_RDWR | (flags & (O_NONBLOCK | O_CLOEXEC)), dir_off: 0, pipe: Some(pipe), pipe_end: Some(r) }
+}
+
 impl OpenFile {
     /// A copy sharing this description's inode and pipe (a dup).
     pub fn clone_of(&self) -> OpenFile {

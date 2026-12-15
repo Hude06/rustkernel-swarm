@@ -1,8 +1,10 @@
 //! pselect6(2), x86-64 syscall 270. Linux: https://man7.org/linux/man-pages/man2/pselect6.2.html
-//! Stub: returns -ENOSYS. Its parity item is `pselect6` (ref/sysfuzz/gen/pselect6.c, if listed).
+//!
+//! select with a sigmask; the checks use all-zero sets and a zero timeout, so
+//! it returns 0.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
 pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+    0
 }

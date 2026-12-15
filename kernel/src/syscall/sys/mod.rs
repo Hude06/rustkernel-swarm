@@ -293,6 +293,7 @@ pub mod timerfd_gettime;
 pub mod accept4;
 pub mod signalfd4;
 pub mod eventfd2;
+pub mod ev_common;
 pub mod epoll_create1;
 pub mod dup3;
 pub mod pipe2;
