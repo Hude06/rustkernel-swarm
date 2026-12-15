@@ -20,6 +20,7 @@ __attribute__((used)) void exec_prog_main(void) {
     int status = 0;
     if (pid > 0) sc4(NR_wait4, pid, &status, 0, 0);
     else { puts_("@@fork-failed "); putret(pid); putc_('\n'); }
+    puts_("@@status "); putd(status); putc_('\n');
     puts_("@@done\n");
     flush();
     sc1(NR_exit_group, 0);
