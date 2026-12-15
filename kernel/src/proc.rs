@@ -20,7 +20,7 @@ use crate::signal::SigState;
 pub const BRK_START: usize = 0x0100_0000;
 
 /// Where `mmap` without a hint starts searching downward (below the stack).
-pub const MMAP_BASE: usize = crate::exec::STACK_TOP - crate::exec::STACK_SIZE - 0x1000_0000;
+pub const MMAP_BASE: usize = 0x0000_7fff_f7ff_1000;
 
 #[derive(Clone)]
 pub struct Proc {
@@ -68,6 +68,8 @@ pub struct Proc {
     pub mempolicy_mask: u64,
     /// Installed seccomp filter (SECCOMP_MODE_FILTER); empty = no filter.
     pub seccomp: Vec<crate::syscall::sys::seccomp::Filter>,
+    /// `setpriority`/`getpriority` nice value (Linux's `mm->nice`).
+    pub nice: i64,
 }
 
 /// Real, effective, saved and filesystem ids. Root (euid 0) holds every capability; dropping
@@ -169,6 +171,7 @@ impl Proc {
             mempolicy_mode: 2,
             mempolicy_mask: 1,
             seccomp: Vec::new(),
+            nice: 0,
         }
     }
 

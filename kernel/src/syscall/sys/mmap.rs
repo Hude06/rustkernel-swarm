@@ -102,8 +102,17 @@ pub fn call(args: &Args) -> isize {
             if h != 0 && free_at_hint {
                 h
             } else {
-                match p.vm.find_free_range(rlen, proc::MMAP_BASE) {
-                    Some(a) if a >= MMAP_MIN_ADDR => a,
+                // Top-down from MMAP_BASE, like Linux: the first candidate is
+                // MMAP_BASE - rlen; fall back to the gap search if taken.
+                let top = proc::MMAP_BASE.checked_sub(rlen);
+                let placed = top.filter(|&x| {
+                    x >= MMAP_MIN_ADDR && p.vm.find_ge(x).map_or(true, |v| v.start >= x + rlen)
+                });
+                match placed
+                    .or_else(|| p.vm.find_free_range(rlen, proc::MMAP_BASE))
+                    .filter(|&a| a >= MMAP_MIN_ADDR)
+                {
+                    Some(a) => a,
                     _ => return -ENOMEM,
                 }
             }

@@ -176,6 +176,29 @@ impl VmaSpace {
         }
     }
 
+    /// Extend the VMA covering `[start, start + len)` so it ends at
+    /// `new_end` (mremap growing in place). Fails when no VMA covers the
+    /// range, when `new_end` is not past the old end or not page-aligned,
+    /// or when the growth would collide with the next VMA.
+    pub fn grow(&mut self, start: usize, len: usize, new_end: usize) -> bool {
+        if len == 0 || new_end <= start + len || new_end & (FRAME_SIZE - 1) != 0 {
+            return false;
+        }
+        let idx = match self
+            .vmas
+            .iter()
+            .position(|v| v.start <= start && v.end >= start + len)
+        {
+            Some(i) => i,
+            None => return false,
+        };
+        if self.vmas.get(idx + 1).map_or(false, |n| n.start < new_end) {
+            return false;
+        }
+        self.vmas[idx].end = new_end;
+        true
+    }
+
     /// Remove the VMA(s) covering `[start, end)`, unmapping their pages.
     /// Returns false if the range is not covered by exactly whole VMAs.
     pub fn remove(&mut self, start: usize, end: usize) -> bool {
