@@ -72,7 +72,8 @@ pub fn call(args: &Args) -> isize {
         if matches!(inode.borrow().kind, vfs::InodeKind::Dir) && flags & 3 != 0 {
             return Err(EISDIR);
         }
-        let fd = p.fds.insert(vfs::OpenFile::new(inode, flags & !(O_CREAT | O_EXCL | O_NOFOLLOW)));
+        // 64-bit Linux forces O_LARGEFILE on every open(2)-family call; fcntl(F_GETFL) shows it.
+        let fd = p.fds.insert(vfs::OpenFile::new(inode, (flags & !(O_CREAT | O_EXCL | O_NOFOLLOW)) | vfs::O_LARGEFILE));
         Ok(fd as isize)
     })
     .unwrap_or_else(|e: isize| -e)
