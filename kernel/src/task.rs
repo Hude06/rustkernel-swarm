@@ -705,10 +705,22 @@ fn exec_data(data: &[u8], name: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], dept
     if !crate::exec::is_elf(&data) {
         return Err(ENOEXEC);
     }
+    // A dynamic binary: read its PT_INTERP loader (if any) and pass it on.
+    let interp = match crate::exec::interp_path(&data) {
+        Some(p) => {
+            let path = match core::str::from_utf8(&p) {
+                Ok(s) => s,
+                Err(_) => return Err(ENOEXEC),
+            };
+            let bytes = read_executable(path)?;
+            Some(bytes)
+        }
+        None => None,
+    };
     let mut vm = crate::mm::vma::VmaSpace::new().map_err(|_| ENOMEM)?;
     let av: Vec<&[u8]> = argv.iter().map(|v| v.as_slice()).collect();
     let ev: Vec<&[u8]> = envp.iter().map(|v| v.as_slice()).collect();
-    let loaded = crate::exec::load(&mut vm, &data, &av, &ev, name.as_bytes()).map_err(|e| match e {
+    let loaded = crate::exec::load(&mut vm, &data, interp.as_deref(), &av, &ev, name.as_bytes()).map_err(|e| match e {
         crate::exec::LoadError::OutOfMemory => ENOMEM,
         _ => ENOEXEC,
     })?;

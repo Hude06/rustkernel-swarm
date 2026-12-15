@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 pub const AF_UNIX: u32 = 1;
+pub const AF_INET: u32 = 2;
 pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_CLOEXEC: u32 = 0x80000;
 pub const SOL_SOCKET: u32 = 1;

@@ -108,6 +108,11 @@ pub fn call(args: &Args) -> isize {
                 _ => Err(ENOTTY),
             };
         }
+        // Sockets: the interface flags requests go to the net device layer
+        // (SIOCGIFFLAGS/SIOCSIFFLAGS on "lo"), like Linux's sock_ioctl.
+        if of.sock.is_some() {
+            return crate::fs::net::dev_ioctl(cmd, arg);
+        }
         let kind = of.inode.borrow().kind;
         match kind {
             InodeKind::File | InodeKind::Dir => match cmd {
