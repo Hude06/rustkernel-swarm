@@ -76,6 +76,9 @@ pub struct Inode {
     /// Access and modification times as (secs, nsecs) since the epoch.
     pub atime: (i64, i64),
     pub mtime: (i64, i64),
+    /// Extended attributes: (name, value) pairs in insertion order, the way
+    /// simple_xattr lists them on tmpfs.
+    pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 pub type InodeRef = Rc<RefCell<Inode>>;
@@ -90,6 +93,7 @@ pub fn inode(kind: InodeKind, mode: u32) -> InodeRef {
         children: BTreeMap::new(),
         atime: (0, 0),
         mtime: (0, 0),
+        xattrs: Vec::new(),
     }))
 }
 
@@ -398,6 +402,23 @@ pub fn create(root: &InodeRef, path: &str, mode: u32) -> Result<InodeRef, isize>
     let f = inode(InodeKind::File, S_IFREG | (mode & 0o7777));
     parent.borrow_mut().children.insert(name, f.clone());
     Ok(f)
+}
+
+/// Create a symbolic link at `path` pointing at `target`. Fails if the name
+/// is taken or the parent is missing.
+pub fn symlink(root: &InodeRef, path: &str, target: &str) -> Result<(), isize> {
+    let name = components(path).last().ok_or(ENOENT)?.to_string();
+    let parent = parent_of(root, path).ok_or(ENOENT)?;
+    if !matches!(parent.borrow().kind, InodeKind::Dir) {
+        return Err(ENOTDIR);
+    }
+    if parent.borrow().children.contains_key(&name) {
+        return Err(EEXIST);
+    }
+    let l = inode(InodeKind::Link, S_IFLNK | 0o777);
+    l.borrow_mut().data = target.as_bytes().to_vec();
+    parent.borrow_mut().children.insert(name, l);
+    Ok(())
 }
 
 /// Remove the directory entry `path`. Fails if it is missing or a directory.
