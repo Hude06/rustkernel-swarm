@@ -27,4 +27,4 @@ pub struct Args {
 }
 
 /// Debug: print every syscall (never on in a commit).
-pub const TRACE: bool = true;
+pub const TRACE: bool = false;

@@ -186,6 +186,11 @@ extern "C" {
 pub fn set_kernel_stack(top: usize) {
     // SAFETY: single CPU, interrupts off in the kernel; plain stores.
     unsafe { KSTACK_TOP = top };
+    // `syscall_entry` loads RSP from SYSCALL_KSTACK_TOP, so it must be the same
+    // stack `user_frame()` reads (KSTACK_TOP). Otherwise a task's syscall frame
+    // lands on the boot ring-0 stack while fork/execve read the task's own,
+    // and the child resumes with the wrong (initial) frame.
+    unsafe { SYSCALL_KSTACK_TOP = top as u64 };
     super::gdt::set_rsp0(top as u64);
 }
 

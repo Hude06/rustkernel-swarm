@@ -144,10 +144,21 @@ impl AddressSpace {
             // half is free for user mappings and nothing there aliases kernel
             // memory.
             write(pml4.addr(), 0, ent(pdpt.addr(), PRESENT | WRITE));
-            // Copy the kernel's PDPT (boot_pml4[0]) into the new PDPT, so the
-            // identity-mapped kernel half is reachable through fresh tables.
+            // Clone ONLY the first 2 MiB of the identity map into PML4[0], and
+            // supervisor-only. Cloning the whole 4 GiB would make every low
+            // user mapping alias the identity frame that the frame allocator
+            // also hands out, so once the heap grew past phys 0x400000 it would
+            // clobber user text/brk. With only 2 MiB cloned, user mappings at
+            // or above 2 MiB get fresh frames; ring-0 code (syscall/exception
+            // handlers running under this user CR3) reaches the kernel stack
+            // and heap through the direct map (PML4[256]) instead.
             let boot_pdpt = (read(boot_pml4().addr(), 0) & ADDR_MASK) as usize;
-            clone_table(boot_pdpt, pdpt.addr(), 3);
+            let boot_pd = (read(boot_pdpt, 0) & ADDR_MASK) as usize;
+            // boot_pd[0] maps phys 0..2 MiB as one 2 MiB page; reuse it as-is
+            // (it carries no USER bit). pd[1..] stay zero, so 2 MiB..4 GiB is
+            // unmapped here and user mappings land on fresh frames.
+            write(pd.addr(), 0, read(boot_pd, 0) & !USER);
+            write(pdpt.addr(), 0, ent(pd.addr(), PRESENT | WRITE));
             // A second, private copy of the direct map for PML4[256], so the
             // kernel can still reach phys_to_virt() while this space is live.
             // It must be its own tables, not the boot PDPT: `destroy` frees
