@@ -53,6 +53,8 @@ pub struct Task {
     pub argv: Vec<Vec<u8>>,
     /// CLONE_CHILD_CLEARTID: zeroed when the task exits.
     pub clear_child_tid: usize,
+    /// The tick at which a sleeping task wakes (0: not sleeping).
+    pub sleep_ticks: u64,
     /// The signal sent to the parent when this task exits (clone(2)'s low
     /// flag bits). 0 means "no signal": the task is auto-reaped on exit and
     /// is not waitable, as Linux's clone(2) with exit_signal 0 behaves.
@@ -202,21 +204,75 @@ fn switch_to(ni: usize) {
     unsafe { asys::switch(save, rsp) };
 }
 
-/// The next runnable task after the running one, round robin.
+/// The next runnable task after the running one, round robin. Sleeping tasks
+/// (sleep_ticks in the future) are skipped.
 fn pick_next() -> Option<usize> {
     let ts = tasks();
     let n = ts.len();
+    let now = ticks();
     let start = index_of(current_pid()).map_or(0, |i| i + 1);
-    (0..n).map(|k| (start + k) % n).find(|&i| ts[i].state == State::Runnable)
+    (0..n)
+        .map(|k| (start + k) % n)
+        .find(|&i| ts[i].state == State::Runnable && ts[i].sleep_ticks <= now)
 }
 
 /// Let another runnable task run; returns when this task is picked again.
-/// Blocking waits loop on this.
+/// Blocking waits loop on this. With nothing runnable, halt until the next
+/// timer tick.
 pub fn yield_now() {
-    if let Some(i) = pick_next() {
-        switch_to(i);
+    loop {
+        if let Some(i) = pick_next() {
+            switch_to(i);
+            return;
+        }
+        // SAFETY: interrupts on so the PIT wakes us; hlt returns on any IRQ.
+        unsafe { core::arch::asm!("sti", "hlt", options(nomem, preserves_flags)) };
     }
 }
+
+/// The current tick count (100 Hz PIT ticks).
+fn ticks() -> u64 {
+    // SAFETY: single CPU; only the timer handler and syscall context touch it.
+    unsafe { TICKS }
+}
+
+/// Sleep for `n` ticks (the timer wakes the task).
+pub fn sleep(n: u64) {
+    let t = current();
+    t.sleep_ticks = ticks() + n;
+    yield_now();
+}
+
+/// Ticks per scheduling slice.
+const SLICE_N: u64 = 3;
+
+/// The PIT timer tick: wake sleepers whose deadline passed and, every slice,
+/// switch to the next runnable task.
+pub fn timer_tick() {
+    // SAFETY: single CPU; the timer handler is the only writer.
+    unsafe {
+        TICKS += 1;
+        SLICE -= 1;
+    }
+    let now = ticks();
+    let ts = tasks();
+    for t in ts.iter_mut() {
+        if t.sleep_ticks != 0 && t.sleep_ticks <= now {
+            t.sleep_ticks = 0;
+        }
+    }
+    // SAFETY: single CPU; the timer handler is the only writer.
+    let slice = unsafe { SLICE };
+    if slice == 0 {
+        unsafe { SLICE = SLICE_N };
+        if let Some(i) = pick_next() {
+            switch_to(i);
+        }
+    }
+}
+
+static mut TICKS: u64 = 0;
+static mut SLICE: u64 = SLICE_N;
 
 /// Create /init (pid 1) from a loaded image and run it. Never returns.
 pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, files: crate::syscall::proc::Proc) -> ! {
@@ -236,6 +292,7 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         exe: String::from("/init"),
         argv: alloc::vec![Vec::from("/init")],
         clear_child_tid: 0,
+        sleep_ticks: 0,
         exit_signal: SIGCHLD as i32,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
@@ -301,6 +358,7 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         exe: parent.exe.clone(),
         argv: parent.argv.clone(),
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
+        sleep_ticks: 0,
         exit_signal,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);

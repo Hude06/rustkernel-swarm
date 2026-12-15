@@ -35,6 +35,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     println!("{BANNER}");
     arch::init();
     arch::syscall::init();
+    arch::timer::init();
     let t = arch::self_test();
     println!(
         "rustkernel: arch: GDT, TSS (tr {:#x}) and IDT loaded, cs {:#x}, int3 round trip {}: {}",
