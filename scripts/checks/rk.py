@@ -426,6 +426,155 @@ def shell_script(seed):
     return "\n".join(lines) + "\n"
 
 
+def libc_program(seed):
+    """A C source using real glibc, generated from the seed: stdio (ints/strings/
+    doubles), malloc/realloc/free loops, qsort/bsearch, string.h, file I/O with
+    fopen/fprintf/fgets/fseek in /scratch, opendir/readdir (sorted before
+    printing), getenv/setenv, atexit and a seed-derived exit code. Only stable
+    values are printed: no addresses, times or pids."""
+    import random
+    r = random.Random(seed)
+    words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "42", "-7", "hello world", "rustkernel"]
+    n_malloc = r.randint(4, 12)
+    n_arr = r.randint(8, 40)
+    n_file = r.randint(3, 9)
+    n_keys = r.randint(2, 5)
+    ints = [r.randint(-1000, 1000) for _ in range(4)]
+    dbls = [round(r.uniform(-100, 100), 6) for _ in range(3)]
+    s1, s2 = r.choice(words), r.choice(words)
+    exit_code = r.randint(0, 250)
+    env_val = r.choice(words)
+    arr = [r.randint(-999, 999) for _ in range(n_arr)]
+    keys = [r.randint(-999, 999) for _ in range(n_keys)]
+    lines = "\n".join(f'    fprintf(f, "L{i} %d %s\\n", {r.randint(-99, 99)}, "{r.choice(words)}");' for i in range(n_file))
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dirent.h>
+
+static int cmp_int(const void *a, const void *b) {{
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}}
+
+static int cmp_str(const void *a, const void *b) {{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}}
+
+static void fin(void) {{ printf("atexit fired\\n"); }}
+
+int main(void) {{
+    atexit(fin);
+    printf("A ints %d %d %d %d\\n", {ints[0]}, {ints[1]}, {ints[2]}, {ints[3]});
+    printf("B strs {s1}|{s2}\\n");
+    printf("C dbl %g %.6f %.3e\\n", {dbls[0]}, {dbls[1]}, {dbls[2]});
+    {{ /* malloc/realloc/free loop */
+        unsigned st = {seed & 0xffffffff}u;
+        size_t total = 0;
+        for (int i = 0; i < {n_malloc}; i++) {{
+            st = st * 1103515245u + 12345u;
+            size_t sz = 1u + (st % 97u);
+            char *p = malloc(sz);
+            if (!p) {{ printf("D malloc-failed\\n"); return 90; }}
+            for (size_t j = 0; j < sz; j++) p[j] = (char)(st >> (j % 24));
+            st = st * 1103515245u + 12345u;
+            p = realloc(p, sz + 1 + (st % 33u));
+            if (!p) {{ printf("D realloc-failed\\n"); return 91; }}
+            for (size_t j = 0; j < sz; j++) total += (unsigned char)p[j];
+            free(p);
+        }}
+        printf("D malloc sum=%zu iters={n_malloc}\\n", total);
+    }}
+    {{ /* qsort + bsearch */
+        int a[{n_arr}] = {{{", ".join(str(v) for v in arr)}}};
+        int keys[{n_keys}] = {{{", ".join(str(v) for v in keys)}}};
+        qsort(a, {n_arr}, sizeof(int), cmp_int);
+        printf("E sorted");
+        for (int i = 0; i < {n_arr}; i++) printf(" %d", a[i]);
+        printf("\\n");
+        for (int i = 0; i < {n_keys}; i++) {{
+            int *f = bsearch(&keys[i], a, {n_arr}, sizeof(int), cmp_int);
+            printf("F key %d %s\\n", keys[i], f ? "found" : "absent");
+        }}
+    }}
+    {{ /* string.h */
+        char buf[128];
+        strcpy(buf, "{s1}");
+        strcat(buf, "/");
+        strcat(buf, "{s2}");
+        printf("G str len=%zu cat=%s cmp=%d strstr=%d strchr=%d\\n",
+               strlen(buf), buf, strcmp(buf, "{s1}"),
+               strstr(buf, "{s2}") != NULL, strchr(buf, '/') != NULL);
+    }}
+    {{ /* file I/O in /scratch */
+        FILE *f = fopen("/scratch/libc-static.dat", "w");
+        if (!f) {{ printf("H fopen-w-failed\\n"); return 92; }}
+        fprintf(f, "hdr %d\\n", {exit_code});
+{lines}
+        fclose(f);
+        f = fopen("/scratch/libc-static.dat", "r");
+        if (!f) {{ printf("H fopen-r-failed\\n"); return 93; }}
+        char line[128];
+        int n = 0;
+        while (fgets(line, sizeof line, f)) {{ printf("H %s", line); n++; }}
+        fseek(f, 0, SEEK_SET);
+        int c = fgetc(f);
+        printf("H rewind first=%c lines=%d\\n", c, n);
+        fseek(f, -1, SEEK_END);
+        c = fgetc(f);
+        printf("H last=%c\\n", c);
+        fclose(f);
+    }}
+    {{ /* opendir/readdir on /fixture, sorted before printing */
+        DIR *d = opendir("/fixture");
+        if (!d) {{ printf("I opendir-failed\\n"); return 94; }}
+        char *names[16];
+        int n = 0;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL && n < 16) names[n++] = strdup(e->d_name);
+        closedir(d);
+        qsort(names, n, sizeof(char *), cmp_str);
+        printf("I dir");
+        for (int i = 0; i < n; i++) printf(" %s", names[i]);
+        printf("\\n");
+    }}
+    printf("J getenv %s %s\\n", getenv("RK_LC_TEST") ? getenv("RK_LC_TEST") : "(null)",
+           getenv("PATH") ? getenv("PATH") : "(null)");
+    printf("K unset %s\\n", getenv("RK_NO_SUCH_VAR") ? "set" : "unset");
+    setenv("RK_LC_TEST", "{env_val}", 1);
+    printf("L setenv %s\\n", getenv("RK_LC_TEST"));
+    printf("M exit %d\\n", {exit_code});
+    return {exit_code};
+}}
+'''
+
+
+@milestone
+def libc_static():
+    """A seeded C program using real glibc (stdio, malloc, qsort, files, dirs)
+    runs on rustkernel and prints what Linux prints, byte for byte."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = libc_program(seed)
+    prog = TMP / "libc-prog"
+    subprocess.run([cc(), "-static", "-O1", "-o", str(prog), "-"], input=src, text=True, check=True)
+    init = build_program("exec_prog.c")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(rb is not None, "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "glibc program output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
 def cmd_milestone(args):
     name = args[0]
     if name not in MILESTONES:
