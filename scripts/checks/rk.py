@@ -1368,21 +1368,47 @@ int main(void) {{
         }}
     }}
     /* PS: busybox ps -o comm over the live process table (task check-procfs-ps).
-     * The child's stdout is the console; flush the parent's stdio buffer first so
-     * the ps output lands in order. Only command names are printed (stable). */
+     * Kernel worker thread names vary between runs, so the program captures the
+     * ps output through a pipe and prints only the stable entries (init, prog,
+     * ps), sorted. Flush the parent's stdio buffer first so ordering holds. */
     fflush(NULL);
     {{
-        pid_t q = fork();
-        if (q == 0) {{
-            char *psargv[] = {{"ps", "-o", "comm", 0}};
-            execve("/bin/ps", psargv, 0);
-            printf("PS-exec-failed\\n");
-            _exit(97);
-        }} else if (q > 0) {{
+        int ppipe[2];
+        if (pipe(ppipe) != 0) printf("PS-pipe-failed\\n");
+        else {{
+            pid_t q = fork();
+            if (q == 0) {{
+                close(ppipe[0]);
+                dup2(ppipe[1], 1);
+                close(ppipe[1]);
+                char *psargv[] = {{"ps", "-o", "comm", 0}};
+                execve("/bin/ps", psargv, 0);
+                _exit(97);
+            }}
+            close(ppipe[1]);
+            static char pbuf[65536];
+            size_t off = 0, c;
+            while (off < sizeof pbuf && (c = read(ppipe[0], pbuf + off, sizeof pbuf - off)) > 0)
+                off += c;
+            close(ppipe[0]);
+            pbuf[off] = 0;
+            char *names[8];
+            int nn = 0;
+            char *p = pbuf;
+            while (*p) {{
+                char *nl = strchr(p, '\\n');
+                if (nl) *nl = 0;
+                if (strcmp(p, "init") == 0 || strcmp(p, "prog") == 0 || strcmp(p, "ps") == 0) {{
+                    if (nn < 8) names[nn++] = p;
+                }}
+                if (!nl) break;
+                p = nl + 1;
+            }}
+            qsort(names, nn, sizeof(names[0]), cmp_str);
+            for (int i = 0; i < nn; i++) printf("PS name %s\\n", names[i]);
             int st;
-            wait4(q, &st, 0, NULL);
-            printf("PS-wait status=%d\\n", st);
-        }} else printf("PS-fork-failed\\n");
+            if (q > 0) {{ wait4(q, &st, 0, NULL); printf("PS-wait status=%d\\n", st); }}
+        }}
     }}
     printf("PS-DONE\\n");
     printf("Z done\\n");
