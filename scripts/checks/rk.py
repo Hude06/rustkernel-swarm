@@ -1213,9 +1213,12 @@ def libc_dynamic():
 def pthreads():
     """A seeded static glibc pthreads program (clone threads, TLS, pthread_once,
     barrier, mutex/condvar phases, rwlock, pthread_kill+sigwaitinfo, a detached
-    thread) runs on rustkernel and prints what Linux prints, byte for byte.
-    Every value is stored per thread and printed by main in creation order, so
-    the output is deterministic regardless of scheduling."""
+    thread) plus v2 contention: a contended mutex/atomic counter, a producer/
+    consumer bounded queue, concurrent rwlock readers against a writer (tear
+    check), per-thread join values, and 64 batched short-lived threads. Runs on
+    rustkernel and prints what Linux prints, byte for byte. Every value is
+    stored per thread or accumulated under a lock and printed by main in a
+    fixed order, so the output is deterministic regardless of scheduling."""
     seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
     prog = TMP / "pthreads-prog"
     src = (ROOT / "ref" / "programs" / "pthreads.c").read_text()
