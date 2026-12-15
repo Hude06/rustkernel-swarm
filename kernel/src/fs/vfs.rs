@@ -73,6 +73,9 @@ pub struct Inode {
     pub data: Vec<u8>,
     /// Directory entries, keyed by name.
     pub children: BTreeMap<String, InodeRef>,
+    /// Access and modification times as (secs, nsecs) since the epoch.
+    pub atime: (i64, i64),
+    pub mtime: (i64, i64),
 }
 
 pub type InodeRef = Rc<RefCell<Inode>>;
@@ -85,6 +88,8 @@ pub fn inode(kind: InodeKind, mode: u32) -> InodeRef {
         gid: 0,
         data: Vec::new(),
         children: BTreeMap::new(),
+        atime: (0, 0),
+        mtime: (0, 0),
     }))
 }
 
@@ -112,6 +117,8 @@ pub fn from_node(node: &Node) -> InodeRef {
                 let mut r = root.borrow_mut();
                 r.uid = meta.uid;
                 r.gid = meta.gid;
+                r.atime = (meta.mtime as i64, 0);
+                r.mtime = (meta.mtime as i64, 0);
                 for (name, child) in children {
                     r.children.insert(name.clone(), from_node(child));
                 }
@@ -125,12 +132,19 @@ pub fn from_node(node: &Node) -> InodeRef {
                 r.uid = meta.uid;
                 r.gid = meta.gid;
                 r.data = data.clone();
+                r.atime = (meta.mtime as i64, 0);
+                r.mtime = (meta.mtime as i64, 0);
             }
             i
         }
         Node::Symlink { target, .. } => {
             let i = inode(InodeKind::Link, S_IFLNK | 0o777);
-            i.borrow_mut().data = target.clone();
+            {
+                let mut r = i.borrow_mut();
+                r.data = target.clone();
+                r.atime = (meta.mtime as i64, 0);
+                r.mtime = (meta.mtime as i64, 0);
+            }
             i
         }
         Node::ChrDev { major, minor, .. } => {
