@@ -350,6 +350,14 @@ def milestone(fn):
     return fn
 
 
+def ran(body, *needles):
+    """Harness self-check: Linux produced the body, the program really ran (no
+    exec/fork failure) and printed its own final line(s). Without this, a run
+    where both kernels fail to exec the program would compare equal and pass."""
+    return (body is not None and "@@exec-failed" not in body and "@@fork-failed" not in body
+            and all(n in body for n in needles))
+
+
 @milestone
 def run_init():
     """/init (a static ELF) runs in user mode, writes a line built from a per-run token, and exits."""
@@ -570,7 +578,7 @@ def libc_static():
         m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
         return m.group(1) if m else None
     rb, cb = body(ref), body(cand)
-    return [(rb is not None, "Linux ran the program (harness self-check)", ref[-800:]),
+    return [(ran(rb, 'atexit fired'), "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "glibc program output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 BUSYBOX_APPLET_LINKS = sorted(set(BUSYBOX_APPLETS + [
@@ -677,7 +685,7 @@ def busybox_applets():
     if os.environ.get("RK_MILESTONE_DUMP"):
         print("--- linux body ---", file=sys.stderr)
         print(rb or "", file=sys.stderr)
-    return [(rb is not None, "Linux ran the script (harness self-check)", ref[-800:]),
+    return [(ran(rb, 'trap-exit'), "Linux ran the script (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "busybox applets output matches Linux byte for byte",
              f"--- script\n{script}\n--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
@@ -927,7 +935,7 @@ def inet_loopback():
     if os.environ.get("RK_MILESTONE_DUMP"):
         print("--- linux body ---", file=sys.stderr)
         print(rb or "", file=sys.stderr)
-    return [(rb is not None, "Linux ran the program (harness self-check)", ref[-800:]),
+    return [(ran(rb, 'H done'), "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "inet loopback output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
@@ -1081,7 +1089,7 @@ def libc_dynamic():
         m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
         return m.group(1) if m else None
     rb, cb = body(ref), body(cand)
-    return [(rb is not None, "Linux ran the program (harness self-check)", ref[-800:]),
+    return [(ran(rb, 'G exit', 'atexit fired'), "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "dynamic program output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
