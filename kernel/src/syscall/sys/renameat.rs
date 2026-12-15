@@ -4,7 +4,7 @@
 //! only uses AT_FDCWD, so relative-to-dirfd resolution is not exercised.
 
 use crate::fs::vfs;
-use crate::syscall::{errno::EBADF, proc, Args};
+use crate::syscall::{at, errno::EBADF, proc, Args};
 
 pub fn call(args: &Args) -> isize {
     for dirfd in [args.a0 as i32 as i64, args.a2 as i32 as i64] {
@@ -22,5 +22,10 @@ pub fn call(args: &Args) -> isize {
         Ok(s) => s,
         Err(e) => return e,
     };
-    proc::with(|p| vfs::rename(&p.root, &old, &new).map(|_| 0).unwrap_or_else(|e| -e))
+    proc::with(|p| -> Result<isize, isize> {
+        let old = at::abs_path(p, args.a0 as i32 as i64, &old)?;
+        let new = at::abs_path(p, args.a2 as i32 as i64, &new)?;
+        vfs::rename(&p.root, &old, &new).map(|_| 0)
+    })
+    .unwrap_or_else(|e| -e)
 }

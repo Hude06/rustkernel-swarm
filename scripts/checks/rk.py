@@ -426,6 +426,262 @@ def shell_script(seed):
     return "\n".join(lines) + "\n"
 
 
+def libc_program(seed):
+    """A C source using real glibc, generated from the seed: stdio (ints/strings/
+    doubles), malloc/realloc/free loops, qsort/bsearch, string.h, file I/O with
+    fopen/fprintf/fgets/fseek in /scratch, opendir/readdir (sorted before
+    printing), getenv/setenv, atexit and a seed-derived exit code. Only stable
+    values are printed: no addresses, times or pids."""
+    import random
+    r = random.Random(seed)
+    words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "42", "-7", "hello world", "rustkernel"]
+    n_malloc = r.randint(4, 12)
+    n_arr = r.randint(8, 40)
+    n_file = r.randint(3, 9)
+    n_keys = r.randint(2, 5)
+    ints = [r.randint(-1000, 1000) for _ in range(4)]
+    dbls = [round(r.uniform(-100, 100), 6) for _ in range(3)]
+    s1, s2 = r.choice(words), r.choice(words)
+    exit_code = r.randint(0, 250)
+    env_val = r.choice(words)
+    arr = [r.randint(-999, 999) for _ in range(n_arr)]
+    keys = [r.randint(-999, 999) for _ in range(n_keys)]
+    lines = "\n".join(f'    fprintf(f, "L{i} %d %s\\n", {r.randint(-99, 99)}, "{r.choice(words)}");' for i in range(n_file))
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dirent.h>
+
+static int cmp_int(const void *a, const void *b) {{
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}}
+
+static int cmp_str(const void *a, const void *b) {{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}}
+
+static void fin(void) {{ printf("atexit fired\\n"); }}
+
+int main(void) {{
+    atexit(fin);
+    printf("A ints %d %d %d %d\\n", {ints[0]}, {ints[1]}, {ints[2]}, {ints[3]});
+    printf("B strs {s1}|{s2}\\n");
+    printf("C dbl %g %.6f %.3e\\n", {dbls[0]}, {dbls[1]}, {dbls[2]});
+    {{ /* malloc/realloc/free loop */
+        unsigned st = {seed & 0xffffffff}u;
+        size_t total = 0;
+        for (int i = 0; i < {n_malloc}; i++) {{
+            st = st * 1103515245u + 12345u;
+            size_t sz = 1u + (st % 97u);
+            char *p = malloc(sz);
+            if (!p) {{ printf("D malloc-failed\\n"); return 90; }}
+            for (size_t j = 0; j < sz; j++) p[j] = (char)(st >> (j % 24));
+            st = st * 1103515245u + 12345u;
+            p = realloc(p, sz + 1 + (st % 33u));
+            if (!p) {{ printf("D realloc-failed\\n"); return 91; }}
+            for (size_t j = 0; j < sz; j++) total += (unsigned char)p[j];
+            free(p);
+        }}
+        printf("D malloc sum=%zu iters={n_malloc}\\n", total);
+    }}
+    {{ /* qsort + bsearch */
+        int a[{n_arr}] = {{{", ".join(str(v) for v in arr)}}};
+        int keys[{n_keys}] = {{{", ".join(str(v) for v in keys)}}};
+        qsort(a, {n_arr}, sizeof(int), cmp_int);
+        printf("E sorted");
+        for (int i = 0; i < {n_arr}; i++) printf(" %d", a[i]);
+        printf("\\n");
+        for (int i = 0; i < {n_keys}; i++) {{
+            int *f = bsearch(&keys[i], a, {n_arr}, sizeof(int), cmp_int);
+            printf("F key %d %s\\n", keys[i], f ? "found" : "absent");
+        }}
+    }}
+    {{ /* string.h */
+        char buf[128];
+        strcpy(buf, "{s1}");
+        strcat(buf, "/");
+        strcat(buf, "{s2}");
+        printf("G str len=%zu cat=%s cmp=%d strstr=%d strchr=%d\\n",
+               strlen(buf), buf, strcmp(buf, "{s1}"),
+               strstr(buf, "{s2}") != NULL, strchr(buf, '/') != NULL);
+    }}
+    {{ /* file I/O in /scratch */
+        FILE *f = fopen("/scratch/libc-static.dat", "w");
+        if (!f) {{ printf("H fopen-w-failed\\n"); return 92; }}
+        fprintf(f, "hdr %d\\n", {exit_code});
+{lines}
+        fclose(f);
+        f = fopen("/scratch/libc-static.dat", "r");
+        if (!f) {{ printf("H fopen-r-failed\\n"); return 93; }}
+        char line[128];
+        int n = 0;
+        while (fgets(line, sizeof line, f)) {{ printf("H %s", line); n++; }}
+        fseek(f, 0, SEEK_SET);
+        int c = fgetc(f);
+        printf("H rewind first=%c lines=%d\\n", c, n);
+        fseek(f, -1, SEEK_END);
+        c = fgetc(f);
+        printf("H last=%c\\n", c);
+        fclose(f);
+    }}
+    {{ /* opendir/readdir on /fixture, sorted before printing */
+        DIR *d = opendir("/fixture");
+        if (!d) {{ printf("I opendir-failed\\n"); return 94; }}
+        char *names[16];
+        int n = 0;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL && n < 16) names[n++] = strdup(e->d_name);
+        closedir(d);
+        qsort(names, n, sizeof(char *), cmp_str);
+        printf("I dir");
+        for (int i = 0; i < n; i++) printf(" %s", names[i]);
+        printf("\\n");
+    }}
+    printf("J getenv %s %s\\n", getenv("RK_LC_TEST") ? getenv("RK_LC_TEST") : "(null)",
+           getenv("PATH") ? getenv("PATH") : "(null)");
+    printf("K unset %s\\n", getenv("RK_NO_SUCH_VAR") ? "set" : "unset");
+    setenv("RK_LC_TEST", "{env_val}", 1);
+    printf("L setenv %s\\n", getenv("RK_LC_TEST"));
+    printf("M exit %d\\n", {exit_code});
+    return {exit_code};
+}}
+'''
+
+
+@milestone
+def libc_static():
+    """A seeded C program using real glibc (stdio, malloc, qsort, files, dirs)
+    runs on rustkernel and prints what Linux prints, byte for byte."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = libc_program(seed)
+    prog = TMP / "libc-prog"
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
+    init = build_program("exec_prog.c")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(rb is not None, "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "glibc program output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+BUSYBOX_APPLET_LINKS = sorted(set(BUSYBOX_APPLETS + [
+    "awk", "cut", "find", "xargs", "uniq", "tail", "od", "md5sum", "sha256sum",
+    "gzip", "gunzip", "tar", "diff", "cmp", "expr", "basename", "dirname",
+    "ln", "cp", "mv", "rm", "chmod", "stat", "readlink", "realpath", "env",
+    "true", "false", "test"]))
+
+
+def applet_script(seed):
+    """A seeded shell script exercising 40+ busybox applets (task check-busybox-applets).
+
+    Every line's output is deterministic on Linux: no dates, pids, addresses or times;
+    readdir order is normalized with sort; gzip uses -n (no mtime)."""
+    import random
+    r = random.Random(seed)
+    words = r.sample(["pear", "fig", "kiwi", "mango", "plum", "date", "lime"], 5)
+    nums = [r.randint(-99, 99) for _ in range(10)]
+    rows = [f"{r.choice(['a', 'b', 'c', 'd'])},{r.randint(0, 99)}" for _ in range(4)]
+    L = ["set -u", "cd /scratch", "trap 'echo trap-exit' EXIT",
+         "printf '%s\\n' " + " ".join(f"'{w}'" for w in words) + " > fruits.txt",
+         "printf '%s\\n' " + " ".join(f"'{x}'" for x in rows) + " > csv.txt",
+         # awk
+         "awk -F, '{s+=$2} END{print s}' csv.txt",
+         "awk '{print NR, $0}' fruits.txt | head -n 3",
+         # cut
+         "cut -d, -f1 csv.txt | sort",
+         # sort -n / -r / -u
+         "printf '%s\\n' " + " ".join(str(n) for n in nums) + " | sort -n | tr '\\n' ' '; echo",
+         "printf '%s\\n' " + " ".join(str(n) for n in nums) + " | sort -rn | head -n 3",
+         "printf '%s\\n' " + " ".join(str(abs(n)) for n in nums) + " | sort -u | tr '\\n' ' '; echo",
+         # uniq -c
+         "printf '%s\\n' aa aa bb bb bb cc | sort | uniq -c",
+         # tail, od
+         "tail -n 2 fruits.txt",
+         "printf 'AB\\0CD' | od -c",
+         # md5sum / sha256sum
+         "md5sum csv.txt; sha256sum csv.txt",
+         # gzip / gunzip round trip (-n: no timestamp)
+         "gzip -n -c csv.txt | gunzip | diff - csv.txt && echo gzip-ok",
+         # tar create / list / extract
+         "mkdir -p td/sub; touch td/a.txt td/b.txt td/sub/c.txt",
+         "tar cf td.tar td; tar tf td.tar | sort",
+         "mkdir td2; tar xf td.tar -C td2; diff -r td td2/td && echo tar-ok",
+         # diff / cmp
+         "printf 'x\\ny\\n' > d1; printf 'x\\ny\\nz\\n' > d2",
+         'diff d1 d2; echo "diff=$?"',
+         'cmp d1 d2; echo "cmp=$?"',
+         "diff d1 d1 && echo diff-same",
+         # expr
+         "expr 3 + 4; expr 6 \\* 7; expr length \"hello world\"; expr 10 / 3",
+         # basename / dirname
+         "basename /usr/bin/prog.sh .sh; basename /a/b/; dirname /a/b/c.txt",
+         # test / [ and true / false
+         "[ 5 -gt 3 ]; echo \"gt=$?\"; [ -d td ] && echo dir-yes; [ ! -e nofile ] && echo no-nofile",
+         "true && echo t-yes; false || echo f-no",
+         # find
+         "mkdir -p find/a/b find/c; touch find/top find/a/x find/a/b/y find/c/z",
+         "find find -type f | sort",
+         "find find -name y | sort",
+         # xargs
+         "printf '%s\\n' 1 2 3 4 5 | xargs -n2 echo",
+         "echo a b c | xargs echo X",
+         # ln -s, readlink, realpath
+         "ln -s csv.txt clink; readlink clink; realpath clink",
+         # cp -r, mv, rm -r
+         "cp -r td tdcopy; diff -r td tdcopy && echo cp-ok",
+         "mv csv.txt data.csv; test -f data.csv && echo mv-ok",
+         "rm -rf tdcopy; test ! -e tdcopy && echo rm-ok",
+         # chmod, stat
+         "chmod 640 data.csv; stat -c '%a %F %s' data.csv; stat -c '%s %a %F' fruits.txt",
+         # env
+         "env | sort",
+         # nested functions
+         'outer() { inner() { echo "inner $1"; }; inner go; echo "outer end"; }; outer run',
+         # here-documents (quoted and expanding)
+         "cat <<'EOT'\nline-one\nline-two\nEOT",
+         "v=$(( 2 + 3 )); cat <<EOT\nsum=$v\nEOT",
+         # case
+         "for k in a b zz; do case $k in a) echo case-a;; b) echo case-b;; *) echo case-other;; esac; done"]
+    return "\n".join(L) + "\n"
+
+
+@milestone
+def busybox_applets():
+    """busybox runs a seeded script over 40+ applets and prints what Linux prints."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    script = applet_script(seed)
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/busybox", S_IFREG | 0o755, (REF / "busybox").read_bytes(), None),
+             *[(f"bin/{a}", S_IFLNK | 0o777, b"busybox", None) for a in BUSYBOX_APPLET_LINKS],
+             ("test.sh", S_IFREG | 0o755, script.encode(), None)]
+    init = build_program("exec_sh.c")
+    ref = qemu("ref", initramfs(init, extra), 180)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 180, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@script\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(rb is not None, "Linux ran the script (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "busybox applets output matches Linux byte for byte",
+             f"--- script\n{script}\n--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
 def inet_program(seed):
     """A seeded C program using real glibc sockets over 127.0.0.1: a TCP echo,
     a bulk cross-process transfer with chunked partial reads and an FNV-1a
@@ -647,6 +903,7 @@ int main(void) {{
 
 
 @milestone
+
 def inet_loopback():
     """A seeded glibc program doing TCP and UDP over 127.0.0.1 prints what
     Linux prints, byte for byte."""
@@ -681,108 +938,6 @@ BUSYBOX_APPLET_LINKS = sorted(set(BUSYBOX_APPLETS + [
     "gzip", "gunzip", "tar", "diff", "cmp", "expr", "basename", "dirname",
     "ln", "cp", "mv", "rm", "chmod", "stat", "readlink", "realpath", "env",
     "true", "false", "test"]))
-
-
-def applet_script(seed):
-    """A seeded shell script exercising 40+ busybox applets (task check-busybox-applets).
-
-    Every line's output is deterministic on Linux: no dates, pids, addresses or times;
-    readdir order is normalized with sort; gzip uses -n (no mtime)."""
-    import random
-    r = random.Random(seed)
-    words = r.sample(["pear", "fig", "kiwi", "mango", "plum", "date", "lime"], 5)
-    nums = [r.randint(-99, 99) for _ in range(10)]
-    rows = [f"{r.choice(['a', 'b', 'c', 'd'])},{r.randint(0, 99)}" for _ in range(4)]
-    L = ["set -u", "cd /scratch", "trap 'echo trap-exit' EXIT",
-         "printf '%s\\n' " + " ".join(f"'{w}'" for w in words) + " > fruits.txt",
-         "printf '%s\\n' " + " ".join(f"'{x}'" for x in rows) + " > csv.txt",
-         # awk
-         "awk -F, '{s+=$2} END{print s}' csv.txt",
-         "awk '{print NR, $0}' fruits.txt | head -n 3",
-         # cut
-         "cut -d, -f1 csv.txt | sort",
-         # sort -n / -r / -u
-         "printf '%s\\n' " + " ".join(str(n) for n in nums) + " | sort -n | tr '\\n' ' '; echo",
-         "printf '%s\\n' " + " ".join(str(n) for n in nums) + " | sort -rn | head -n 3",
-         "printf '%s\\n' " + " ".join(str(abs(n)) for n in nums) + " | sort -u | tr '\\n' ' '; echo",
-         # uniq -c
-         "printf '%s\\n' aa aa bb bb bb cc | sort | uniq -c",
-         # tail, od
-         "tail -n 2 fruits.txt",
-         "printf 'AB\\0CD' | od -c",
-         # md5sum / sha256sum
-         "md5sum csv.txt; sha256sum csv.txt",
-         # gzip / gunzip round trip (-n: no timestamp)
-         "gzip -n -c csv.txt | gunzip | diff - csv.txt && echo gzip-ok",
-         # tar create / list / extract
-         "mkdir -p td/sub; touch td/a.txt td/b.txt td/sub/c.txt",
-         "tar cf td.tar td; tar tf td.tar | sort",
-         "mkdir td2; tar xf td.tar -C td2; diff -r td td2/td && echo tar-ok",
-         # diff / cmp
-         "printf 'x\\ny\\n' > d1; printf 'x\\ny\\nz\\n' > d2",
-         'diff d1 d2; echo "diff=$?"',
-         'cmp d1 d2; echo "cmp=$?"',
-         "diff d1 d1 && echo diff-same",
-         # expr
-         "expr 3 + 4; expr 6 \\* 7; expr length \"hello world\"; expr 10 / 3",
-         # basename / dirname
-         "basename /usr/bin/prog.sh .sh; basename /a/b/; dirname /a/b/c.txt",
-         # test / [ and true / false
-         "[ 5 -gt 3 ]; echo \"gt=$?\"; [ -d td ] && echo dir-yes; [ ! -e nofile ] && echo no-nofile",
-         "true && echo t-yes; false || echo f-no",
-         # find
-         "mkdir -p find/a/b find/c; touch find/top find/a/x find/a/b/y find/c/z",
-         "find find -type f | sort",
-         "find find -name y | sort",
-         # xargs
-         "printf '%s\\n' 1 2 3 4 5 | xargs -n2 echo",
-         "echo a b c | xargs echo X",
-         # ln -s, readlink, realpath
-         "ln -s csv.txt clink; readlink clink; realpath clink",
-         # cp -r, mv, rm -r
-         "cp -r td tdcopy; diff -r td tdcopy && echo cp-ok",
-         "mv csv.txt data.csv; test -f data.csv && echo mv-ok",
-         "rm -rf tdcopy; test ! -e tdcopy && echo rm-ok",
-         # chmod, stat
-         "chmod 640 data.csv; stat -c '%a %F %s' data.csv; stat -c '%s %a %F' fruits.txt",
-         # env
-         "env | sort",
-         # nested functions
-         'outer() { inner() { echo "inner $1"; }; inner go; echo "outer end"; }; outer run',
-         # here-documents (quoted and expanding)
-         "cat <<'EOT'\nline-one\nline-two\nEOT",
-         "v=$(( 2 + 3 )); cat <<EOT\nsum=$v\nEOT",
-         # case
-         "for k in a b zz; do case $k in a) echo case-a;; b) echo case-b;; *) echo case-other;; esac; done"]
-    return "\n".join(L) + "\n"
-
-
-@milestone
-def busybox_applets():
-    """busybox runs a seeded script over 40+ applets and prints what Linux prints."""
-    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
-    script = applet_script(seed)
-    extra = [("bin", S_IFDIR | 0o755, None, None),
-             ("bin/busybox", S_IFREG | 0o755, (REF / "busybox").read_bytes(), None),
-             *[(f"bin/{a}", S_IFLNK | 0o777, b"busybox", None) for a in BUSYBOX_APPLET_LINKS],
-             ("test.sh", S_IFREG | 0o755, script.encode(), None)]
-    init = build_program("exec_sh.c")
-    ref = qemu("ref", initramfs(init, extra), 180)
-    kernel, err = build_kernel()
-    if kernel is None:
-        return [(False, "kernel builds", err)]
-    cand = qemu("cand", initramfs(init, extra), 180, kernel=kernel)
-
-    def body(t):
-        m = re.search(r"@@script\n(.*?)^@@done", t, re.S | re.M)
-        return m.group(1) if m else None
-    rb, cb = body(ref), body(cand)
-    if os.environ.get("RK_MILESTONE_DUMP"):
-        print("--- linux body ---", file=sys.stderr)
-        print(rb or "", file=sys.stderr)
-    return [(rb is not None, "Linux ran the script (harness self-check)", ref[-800:]),
-            (cb is not None and cb == rb, "busybox applets output matches Linux byte for byte",
-             f"--- script\n{script}\n--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
 def cmd_milestone(args):
