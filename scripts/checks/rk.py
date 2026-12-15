@@ -87,6 +87,18 @@ def build_program(src, defines=()):
     return out
 
 
+def build_glibc_program(src, static=True, defines=()):
+    """A glibc program from ref/programs/<src>.c (phase-2 milestones: real libc)."""
+    out = TMP / (pathlib.Path(src).stem + ".glibc.elf")
+    cmd = [cc(), "-O1", "-w"]
+    if static:
+        cmd.append("-static")
+    cmd += [f"-D{d}" for d in defines]
+    cmd += ["-o", str(out), str(ROOT / "ref" / "programs" / src)]
+    subprocess.run(cmd, check=True)
+    return out
+
+
 def build_kernel():
     """cargo build --release --offline. Returns (ELF path, None) or (None, error text)."""
     env = dict(os.environ)
@@ -350,6 +362,14 @@ def milestone(fn):
     return fn
 
 
+def ran(body, *needles):
+    """Harness self-check: Linux produced the body, the program really ran (no
+    exec/fork failure) and printed its own final line(s). Without this, a run
+    where both kernels fail to exec the program would compare equal and pass."""
+    return (body is not None and "@@exec-failed" not in body and "@@fork-failed" not in body
+            and all(n in body for n in needles))
+
+
 @milestone
 def run_init():
     """/init (a static ELF) runs in user mode, writes a line built from a per-run token, and exits."""
@@ -368,6 +388,26 @@ def run_init():
 
 BUSYBOX_APPLETS = ["sh", "cat", "echo", "grep", "head", "ls", "mkdir", "printf", "sed", "seq", "sort", "touch", "tr",
                    "wc"]
+
+
+@milestone
+def signals():
+    """A seeded glibc-static program exercises signal delivery; output must equal Linux's."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    init = build_glibc_program("signals.c", defines=(f"SEED={seed}",))
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    ref = qemu("ref", initramfs(init), 120)
+    cand = qemu("cand", initramfs(init), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@sig\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(ran(rb, "depth_max="), "Linux ran the signal tests (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "signal output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
 @milestone
@@ -424,6 +464,859 @@ def shell_script(seed):
         else:
             lines.append("cat /fixture/a.txt | head -n 2 | sed 's/hello/bye/'")
     return "\n".join(lines) + "\n"
+
+
+def libc_program(seed):
+    """A C source using real glibc, generated from the seed: stdio (ints/strings/
+    doubles), malloc/realloc/free loops, qsort/bsearch, string.h, file I/O with
+    fopen/fprintf/fgets/fseek in /scratch, opendir/readdir (sorted before
+    printing), getenv/setenv, atexit and a seed-derived exit code. Only stable
+    values are printed: no addresses, times or pids."""
+    import random
+    r = random.Random(seed)
+    words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "42", "-7", "hello world", "rustkernel"]
+    n_malloc = r.randint(4, 12)
+    n_arr = r.randint(8, 40)
+    n_file = r.randint(3, 9)
+    n_keys = r.randint(2, 5)
+    ints = [r.randint(-1000, 1000) for _ in range(4)]
+    dbls = [round(r.uniform(-100, 100), 6) for _ in range(3)]
+    s1, s2 = r.choice(words), r.choice(words)
+    exit_code = r.randint(0, 250)
+    env_val = r.choice(words)
+    arr = [r.randint(-999, 999) for _ in range(n_arr)]
+    keys = [r.randint(-999, 999) for _ in range(n_keys)]
+    lines = "\n".join(f'    fprintf(f, "L{i} %d %s\\n", {r.randint(-99, 99)}, "{r.choice(words)}");' for i in range(n_file))
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dirent.h>
+
+static int cmp_int(const void *a, const void *b) {{
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}}
+
+static int cmp_str(const void *a, const void *b) {{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}}
+
+static void fin(void) {{ printf("atexit fired\\n"); }}
+
+int main(void) {{
+    atexit(fin);
+    printf("A ints %d %d %d %d\\n", {ints[0]}, {ints[1]}, {ints[2]}, {ints[3]});
+    printf("B strs {s1}|{s2}\\n");
+    printf("C dbl %g %.6f %.3e\\n", {dbls[0]}, {dbls[1]}, {dbls[2]});
+    {{ /* malloc/realloc/free loop */
+        unsigned st = {seed & 0xffffffff}u;
+        size_t total = 0;
+        for (int i = 0; i < {n_malloc}; i++) {{
+            st = st * 1103515245u + 12345u;
+            size_t sz = 1u + (st % 97u);
+            char *p = malloc(sz);
+            if (!p) {{ printf("D malloc-failed\\n"); return 90; }}
+            for (size_t j = 0; j < sz; j++) p[j] = (char)(st >> (j % 24));
+            st = st * 1103515245u + 12345u;
+            p = realloc(p, sz + 1 + (st % 33u));
+            if (!p) {{ printf("D realloc-failed\\n"); return 91; }}
+            for (size_t j = 0; j < sz; j++) total += (unsigned char)p[j];
+            free(p);
+        }}
+        printf("D malloc sum=%zu iters={n_malloc}\\n", total);
+    }}
+    {{ /* qsort + bsearch */
+        int a[{n_arr}] = {{{", ".join(str(v) for v in arr)}}};
+        int keys[{n_keys}] = {{{", ".join(str(v) for v in keys)}}};
+        qsort(a, {n_arr}, sizeof(int), cmp_int);
+        printf("E sorted");
+        for (int i = 0; i < {n_arr}; i++) printf(" %d", a[i]);
+        printf("\\n");
+        for (int i = 0; i < {n_keys}; i++) {{
+            int *f = bsearch(&keys[i], a, {n_arr}, sizeof(int), cmp_int);
+            printf("F key %d %s\\n", keys[i], f ? "found" : "absent");
+        }}
+    }}
+    {{ /* string.h */
+        char buf[128];
+        strcpy(buf, "{s1}");
+        strcat(buf, "/");
+        strcat(buf, "{s2}");
+        printf("G str len=%zu cat=%s cmp=%d strstr=%d strchr=%d\\n",
+               strlen(buf), buf, strcmp(buf, "{s1}"),
+               strstr(buf, "{s2}") != NULL, strchr(buf, '/') != NULL);
+    }}
+    {{ /* file I/O in /scratch */
+        FILE *f = fopen("/scratch/libc-static.dat", "w");
+        if (!f) {{ printf("H fopen-w-failed\\n"); return 92; }}
+        fprintf(f, "hdr %d\\n", {exit_code});
+{lines}
+        fclose(f);
+        f = fopen("/scratch/libc-static.dat", "r");
+        if (!f) {{ printf("H fopen-r-failed\\n"); return 93; }}
+        char line[128];
+        int n = 0;
+        while (fgets(line, sizeof line, f)) {{ printf("H %s", line); n++; }}
+        fseek(f, 0, SEEK_SET);
+        int c = fgetc(f);
+        printf("H rewind first=%c lines=%d\\n", c, n);
+        fseek(f, -1, SEEK_END);
+        c = fgetc(f);
+        printf("H last=%c\\n", c);
+        fclose(f);
+    }}
+    {{ /* opendir/readdir on /fixture, sorted before printing */
+        DIR *d = opendir("/fixture");
+        if (!d) {{ printf("I opendir-failed\\n"); return 94; }}
+        char *names[16];
+        int n = 0;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL && n < 16) names[n++] = strdup(e->d_name);
+        closedir(d);
+        qsort(names, n, sizeof(char *), cmp_str);
+        printf("I dir");
+        for (int i = 0; i < n; i++) printf(" %s", names[i]);
+        printf("\\n");
+    }}
+    printf("J getenv %s %s\\n", getenv("RK_LC_TEST") ? getenv("RK_LC_TEST") : "(null)",
+           getenv("PATH") ? getenv("PATH") : "(null)");
+    printf("K unset %s\\n", getenv("RK_NO_SUCH_VAR") ? "set" : "unset");
+    setenv("RK_LC_TEST", "{env_val}", 1);
+    printf("L setenv %s\\n", getenv("RK_LC_TEST"));
+    printf("M exit %d\\n", {exit_code});
+    return {exit_code};
+}}
+'''
+
+
+@milestone
+def libc_static():
+    """A seeded C program using real glibc (stdio, malloc, qsort, files, dirs)
+    runs on rustkernel and prints what Linux prints, byte for byte."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = libc_program(seed)
+    prog = TMP / "libc-prog"
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
+    init = build_program("exec_prog.c")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(ran(rb, 'atexit fired'), "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "glibc program output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+BUSYBOX_APPLET_LINKS = sorted(set(BUSYBOX_APPLETS + [
+    "awk", "cut", "find", "xargs", "uniq", "tail", "od", "md5sum", "sha256sum",
+    "gzip", "gunzip", "tar", "diff", "cmp", "expr", "basename", "dirname",
+    "ln", "cp", "mv", "rm", "chmod", "stat", "readlink", "realpath", "env",
+    "true", "false", "test"]))
+
+
+def applet_script(seed):
+    """A seeded shell script exercising 40+ busybox applets (task check-busybox-applets).
+
+    Every line's output is deterministic on Linux: no dates, pids, addresses or times;
+    readdir order is normalized with sort; gzip uses -n (no mtime)."""
+    import random
+    r = random.Random(seed)
+    words = r.sample(["pear", "fig", "kiwi", "mango", "plum", "date", "lime"], 5)
+    nums = [r.randint(-99, 99) for _ in range(10)]
+    rows = [f"{r.choice(['a', 'b', 'c', 'd'])},{r.randint(0, 99)}" for _ in range(4)]
+    L = ["set -u", "cd /scratch", "trap 'echo trap-exit' EXIT",
+         "printf '%s\\n' " + " ".join(f"'{w}'" for w in words) + " > fruits.txt",
+         "printf '%s\\n' " + " ".join(f"'{x}'" for x in rows) + " > csv.txt",
+         # awk
+         "awk -F, '{s+=$2} END{print s}' csv.txt",
+         "awk '{print NR, $0}' fruits.txt | head -n 3",
+         # cut
+         "cut -d, -f1 csv.txt | sort",
+         # sort -n / -r / -u
+         "printf '%s\\n' " + " ".join(str(n) for n in nums) + " | sort -n | tr '\\n' ' '; echo",
+         "printf '%s\\n' " + " ".join(str(n) for n in nums) + " | sort -rn | head -n 3",
+         "printf '%s\\n' " + " ".join(str(abs(n)) for n in nums) + " | sort -u | tr '\\n' ' '; echo",
+         # uniq -c
+         "printf '%s\\n' aa aa bb bb bb cc | sort | uniq -c",
+         # tail, od
+         "tail -n 2 fruits.txt",
+         "printf 'AB\\0CD' | od -c",
+         # md5sum / sha256sum
+         "md5sum csv.txt; sha256sum csv.txt",
+         # gzip / gunzip round trip (-n: no timestamp)
+         "gzip -n -c csv.txt | gunzip | diff - csv.txt && echo gzip-ok",
+         # tar create / list / extract
+         "mkdir -p td/sub; touch td/a.txt td/b.txt td/sub/c.txt",
+         "tar cf td.tar td; tar tf td.tar | sort",
+         "mkdir td2; tar xf td.tar -C td2; diff -r td td2/td && echo tar-ok",
+         # diff / cmp
+         "printf 'x\\ny\\n' > d1; printf 'x\\ny\\nz\\n' > d2",
+         'diff d1 d2; echo "diff=$?"',
+         'cmp d1 d2; echo "cmp=$?"',
+         "diff d1 d1 && echo diff-same",
+         # expr
+         "expr 3 + 4; expr 6 \\* 7; expr length \"hello world\"; expr 10 / 3",
+         # basename / dirname
+         "basename /usr/bin/prog.sh .sh; basename /a/b/; dirname /a/b/c.txt",
+         # test / [ and true / false
+         "[ 5 -gt 3 ]; echo \"gt=$?\"; [ -d td ] && echo dir-yes; [ ! -e nofile ] && echo no-nofile",
+         "true && echo t-yes; false || echo f-no",
+         # find
+         "mkdir -p find/a/b find/c; touch find/top find/a/x find/a/b/y find/c/z",
+         "find find -type f | sort",
+         "find find -name y | sort",
+         # xargs
+         "printf '%s\\n' 1 2 3 4 5 | xargs -n2 echo",
+         "echo a b c | xargs echo X",
+         # ln -s, readlink, realpath
+         "ln -s csv.txt clink; readlink clink; realpath clink",
+         # cp -r, mv, rm -r
+         "cp -r td tdcopy; diff -r td tdcopy && echo cp-ok",
+         "mv csv.txt data.csv; test -f data.csv && echo mv-ok",
+         "rm -rf tdcopy; test ! -e tdcopy && echo rm-ok",
+         # chmod, stat
+         "chmod 640 data.csv; stat -c '%a %F %s' data.csv; stat -c '%s %a %F' fruits.txt",
+         # env
+         "env | sort",
+         # nested functions
+         'outer() { inner() { echo "inner $1"; }; inner go; echo "outer end"; }; outer run',
+         # here-documents (quoted and expanding)
+         "cat <<'EOT'\nline-one\nline-two\nEOT",
+         "v=$(( 2 + 3 )); cat <<EOT\nsum=$v\nEOT",
+         # case
+         "for k in a b zz; do case $k in a) echo case-a;; b) echo case-b;; *) echo case-other;; esac; done"]
+    return "\n".join(L) + "\n"
+
+
+@milestone
+def busybox_applets():
+    """busybox runs a seeded script over 40+ applets and prints what Linux prints."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    script = applet_script(seed)
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/busybox", S_IFREG | 0o755, (REF / "busybox").read_bytes(), None),
+             *[(f"bin/{a}", S_IFLNK | 0o777, b"busybox", None) for a in BUSYBOX_APPLET_LINKS],
+             ("test.sh", S_IFREG | 0o755, script.encode(), None)]
+    init = build_program("exec_sh.c")
+    ref = qemu("ref", initramfs(init, extra), 180)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 180, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@script\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(ran(rb, 'trap-exit'), "Linux ran the script (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "busybox applets output matches Linux byte for byte",
+             f"--- script\n{script}\n--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
+def inet_program(seed):
+    """A seeded C program using real glibc sockets over 127.0.0.1: a TCP echo,
+    a bulk cross-process transfer with chunked partial reads and an FNV-1a
+    checksum, error paths (ECONNREFUSED/EADDRINUSE/EPIPE), poll readiness before
+    accept and after the peer closes, and UDP datagram-boundary preservation.
+    Prints only stable values (labels, fixed ports, counts, checksums) — no
+    heap addresses, no times, no pids."""
+    import random
+    r = random.Random(seed)
+    port = 21000 + seed % 1000
+    uport = port + 1          # UDP receiver
+    usend = port + 2          # UDP sender (fixed port so recvfrom can print it)
+    eport = port + 3          # ECONNREFUSED target (nothing bound)
+    pport = port + 5          # EPIPE / poll-after-close pair
+    bport = port + 6          # bulk transfer listener
+    bulk = r.randint(100_000, 2_000_000)
+    chunk = r.choice([3, 17, 131, 997, 1313, 4093])
+    nudp = r.randint(3, 8)
+    udpsizes = [r.randint(1, 300) for _ in range(nudp)]
+    payload = " ".join(r.choice(["alpha", "beta", "gamma", "delta", "echo"]) for _ in range(r.randint(3, 8)))
+    n = r.randint(2, 5)
+    return f'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <signal.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+static void die(const char *m) {{ perror(m); exit(1); }}
+static void lo_up(void) {{
+  int d = socket(AF_INET, SOCK_DGRAM, 0);
+  if (d < 0) die("lo-socket");
+  struct ifreq ifr; memset(&ifr, 0, sizeof ifr);
+  strcpy(ifr.ifr_name, "lo");
+  if (ioctl(d, SIOCGIFFLAGS, &ifr) < 0) die("SIOCGIFFLAGS");
+  ifr.ifr_flags |= IFF_UP;
+  if (ioctl(d, SIOCSIFFLAGS, &ifr) < 0) die("SIOCSIFFLAGS");
+  close(d);
+}}
+static struct sockaddr_in addr(int p) {{
+  struct sockaddr_in a; memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET; a.sin_port = htons(p);
+  a.sin_addr.s_addr = inet_addr("127.0.0.1");
+  return a;
+}}
+static const char *eno(int e) {{
+  switch (e) {{
+    case ECONNREFUSED: return "ECONNREFUSED";
+    case EADDRINUSE: return "EADDRINUSE";
+    case EPIPE: return "EPIPE";
+    default: return "OTHER";
+  }}
+}}
+static unsigned long long fnv_upd(unsigned long long h, const unsigned char *p, size_t n) {{
+  for (size_t i = 0; i < n; i++) {{ h ^= p[i]; h *= 1099511628211ULL; }}
+  return h;
+}}
+int main(void) {{
+  char buf[512];
+  lo_up();
+  signal(SIGPIPE, SIG_IGN);
+  struct sockaddr_in a = addr({port}), u = addr({uport}), us = addr({usend});
+
+  /* --- TCP echo (small messages, both directions) --- */
+  int ls = socket(AF_INET, SOCK_STREAM, 0);
+  if (ls < 0) die("socket");
+  if (bind(ls, (struct sockaddr *)&a, sizeof a) < 0) die("bind");
+  if (listen(ls, 1) < 0) die("listen");
+  int cs = socket(AF_INET, SOCK_STREAM, 0);
+  if (connect(cs, (struct sockaddr *)&a, sizeof a) < 0) die("connect");
+  int as = accept(ls, 0, 0);
+  if (as < 0) die("accept");
+  printf("A tcp established\\n");
+  for (int i = 0; i < {n}; i++) {{
+    char msg[64];
+    int m = snprintf(msg, sizeof msg, "msg%d:{payload}", i);
+    if (write(cs, msg, m) != m) die("write");
+    int k = read(as, buf, m);
+    if (k != m) die("read-server");
+    buf[m] = 0;
+    printf("B s<-c %s\\n", buf);
+    if (write(as, msg, m) != m) die("write2");
+    k = read(cs, buf, m);
+    if (k != m) die("read-client");
+    buf[m] = 0;
+    printf("C c<-s %s\\n", buf);
+  }}
+  struct sockaddr_in sa; socklen_t sl = sizeof sa;
+  if (getsockname(as, (struct sockaddr *)&sa, &sl) < 0) die("getsockname");
+  printf("D local %s %d\\n", inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
+  if (getpeername(cs, (struct sockaddr *)&sa, &sl) < 0) die("getpeername");
+  printf("E peer %s %d\\n", inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
+  shutdown(cs, SHUT_RDWR); close(cs); close(as); close(ls);
+  printf("F tcp closed\\n");
+
+  /* --- Bulk transfer across processes: child writes, parent reads in chunks --- */
+  size_t bsz = {bulk};
+  unsigned char *bulkbuf = malloc(bsz);
+  if (!bulkbuf) die("malloc");
+  unsigned long lcg = 12345ul + {seed};
+  for (size_t i = 0; i < bsz; i++) {{ lcg = lcg * 1664525ul + 1013904223ul; bulkbuf[i] = (unsigned char)(lcg >> 24); }}
+  int bl = socket(AF_INET, SOCK_STREAM, 0);
+  if (bl < 0) die("bulk-listen");
+  struct sockaddr_in ba = addr({bport});
+  if (bind(bl, (struct sockaddr *)&ba, sizeof ba) < 0) die("bulk-bind");
+  if (listen(bl, 1) < 0) die("bulk-listen2");
+  int bc = socket(AF_INET, SOCK_STREAM, 0);
+  if (connect(bc, (struct sockaddr *)&ba, sizeof ba) < 0) die("bulk-connect");
+  struct pollfd pf = {{ .fd = bl, .events = POLLIN }};
+  int pr = poll(&pf, 1, 5000);
+  if (pr <= 0) die("poll-listen");
+  printf("P1 listen revents %d\\n", pf.revents);
+  int bs = accept(bl, 0, 0);
+  if (bs < 0) die("bulk-accept");
+  pid_t bp = fork();
+  if (bp == 0) {{
+    size_t off = 0;
+    while (off < bsz) {{
+      ssize_t w = write(bc, bulkbuf + off, bsz - off);
+      if (w <= 0) {{ if (w < 0 && errno == EINTR) continue; die("bulk-write"); }}
+      off += (size_t)w;
+    }}
+    close(bc);
+    _exit(0);
+  }}
+  close(bc);
+  unsigned char *chunkbuf = malloc({chunk});
+  if (!chunkbuf) die("malloc2");
+  size_t total = 0; unsigned long long h = 1469598103934665603ULL;
+  printf("BULKSIZE %zu chunk %d\\n", bsz, {chunk});
+  while (total < bsz) {{
+    size_t want = bsz - total; if (want > {chunk}) want = {chunk};
+    ssize_t k = read(bs, chunkbuf, want);
+    if (k == 0) break;
+    if (k < 0) {{ if (errno == EINTR) continue; die("bulk-read"); }}
+    total += (size_t)k;
+    h = fnv_upd(h, chunkbuf, (size_t)k);
+  }}
+  printf("BULK total %zu fnv %016llx\\n", total, h);
+  int bst = 0;
+  if (bp > 0) waitpid(bp, &bst, 0);
+  printf("BULKCHILD status %d\\n", bst);
+  close(bs); close(bl); free(bulkbuf); free(chunkbuf);
+
+  /* --- Errors --- */
+  int ec = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in ea = addr({eport});
+  if (connect(ec, (struct sockaddr *)&ea, sizeof ea) < 0)
+    printf("X refused %s\\n", eno(errno));
+  else printf("X refused none\\n");
+  close(ec);
+  int d1 = socket(AF_INET, SOCK_STREAM, 0);
+  if (bind(d1, (struct sockaddr *)&a, sizeof a) < 0) die("inuse-bind1");
+  int d2 = socket(AF_INET, SOCK_STREAM, 0);
+  if (bind(d2, (struct sockaddr *)&a, sizeof a) < 0)
+    printf("X inuse %s\\n", eno(errno));
+  else printf("X inuse none\\n");
+  close(d1); close(d2);
+  int pl = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in pa = addr({pport});
+  if (bind(pl, (struct sockaddr *)&pa, sizeof pa) < 0) die("pipe-bind");
+  if (listen(pl, 1) < 0) die("pipe-listen");
+  int pc = socket(AF_INET, SOCK_STREAM, 0);
+  if (connect(pc, (struct sockaddr *)&pa, sizeof pa) < 0) die("pipe-connect");
+  int ps = accept(pl, 0, 0);
+  if (ps < 0) die("pipe-accept");
+  close(ps);
+  char t8;
+  while (read(pc, &t8, 1) > 0) {{}}
+  ssize_t w1 = write(pc, "x", 1);
+  struct pollfd p3 = {{ .fd = pc, .events = POLLIN | POLLERR }};
+  poll(&p3, 1, 1000);
+  ssize_t w2 = write(pc, "y", 1);
+  printf("X epipe %s\\n", w2 < 0 ? eno(errno) : (w1 < 0 ? eno(errno) : "none"));
+  struct pollfd pf2 = {{ .fd = pc, .events = POLLIN }};
+  pr = poll(&pf2, 1, 5000);
+  printf("P2 closed revents %d\\n", pr > 0 ? pf2.revents : -1);
+  close(pc); close(pl);
+
+  /* --- UDP: message boundaries + sender port via recvfrom --- */
+  int ur = socket(AF_INET, SOCK_DGRAM, 0);
+  if (ur < 0) die("udp-recv");
+  if (bind(ur, (struct sockaddr *)&u, sizeof u) < 0) die("udp-bind");
+  int usd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (usd < 0) die("udp-send");
+  if (bind(usd, (struct sockaddr *)&us, sizeof us) < 0) die("udp-send-bind");
+  for (int i = 0; i < {nudp}; i++) {{
+    char dg[300];
+    int m = snprintf(dg, sizeof dg, "d%02d:{payload}", i);
+    if (m > {max(udpsizes)}) m = {max(udpsizes)};
+    if (sendto(usd, dg, m, 0, (struct sockaddr *)&u, sizeof u) < 0) die("udp-sendto");
+  }}
+  for (int i = 0; i < {nudp}; i++) {{
+    ssize_t k = recv(ur, buf, sizeof buf, 0);
+    if (k < 0) die("udp-recvfrom");
+    buf[k] = 0;
+    printf("U %d %s\\n", (int)k, buf);
+  }}
+  char dg2[64];
+  int m2 = snprintf(dg2, sizeof dg2, "src:{payload}");
+  if (sendto(usd, dg2, m2, 0, (struct sockaddr *)&u, sizeof u) < 0) die("udp-sendto2");
+  struct sockaddr_in from; socklen_t fl = sizeof from;
+  ssize_t k = recvfrom(ur, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+  if (k < 0) die("udp-recvfrom3");
+  buf[k] = 0;
+  printf("S sender %s %d\\n", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
+  close(usd); close(ur);
+  printf("H done\\n");
+  return 0;
+}}
+'''
+
+
+@milestone
+
+def inet_loopback():
+    """A seeded glibc program doing TCP and UDP over 127.0.0.1 prints what
+    Linux prints, byte for byte."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = inet_program(seed)
+    prog = TMP / "inet-prog"
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
+    init = build_program("exec_prog_inet.c")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(ran(rb, 'H done'), "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "inet loopback output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
+
+BUSYBOX_APPLET_LINKS = sorted(set(BUSYBOX_APPLETS + [
+    "awk", "cut", "find", "xargs", "uniq", "tail", "od", "md5sum", "sha256sum",
+    "gzip", "gunzip", "tar", "diff", "cmp", "expr", "basename", "dirname",
+    "ln", "cp", "mv", "rm", "chmod", "stat", "readlink", "realpath", "env",
+    "true", "false", "test"]))
+
+
+def libc_dynamic_program(seed):
+    """A dynamically linked C program generated from the seed: stdio, bulk
+    malloc/realloc with checksums, bulk file I/O with partial reads and an
+    EOF read, dlopen of libm + cos(), a dlopen failure path, atexit and a
+    seed-derived exit code. Only stable values are printed."""
+    import random
+    r = random.Random(seed)
+    n_bulk = r.randint(2048, 8192)
+    chunk = r.randint(7, 64)
+    ints = [r.randint(-1000, 1000) for _ in range(3)]
+    dbl = round(r.uniform(-10, 10), 6)
+    exit_code = r.randint(0, 250)
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dlfcn.h>
+
+static void fin(void) {{ printf("atexit fired\\n"); }}
+
+int main(void) {{
+    atexit(fin);
+    printf("A ints %d %d %d\\n", {ints[0]}, {ints[1]}, {ints[2]});
+    printf("B dbl %.6f\\n", {dbl});
+    {{ /* bulk malloc/realloc with checksums */
+        unsigned st = {seed & 0xffffffff}u;
+        size_t n = {n_bulk};
+        unsigned char *b = malloc(n);
+        if (!b) {{ printf("C malloc-failed\\n"); return 90; }}
+        unsigned long long sum = 0;
+        for (size_t i = 0; i < n; i++) {{
+            st = st * 1103515245u + 12345u;
+            b[i] = (unsigned char)(st >> 16);
+            sum += b[i];
+        }}
+        size_t n2 = n * 2;
+        unsigned char *b2 = realloc(b, n2);
+        if (!b2) {{ printf("C realloc-failed\\n"); return 91; }}
+        for (size_t i = n; i < n2; i++) {{
+            st = st * 1103515245u + 12345u;
+            b2[i] = (unsigned char)(st >> 8);
+            sum += b2[i];
+        }}
+        free(b2);
+        printf("C bulk sum=%llu n=%zu n2=%zu\\n", sum, n, n2);
+    }}
+    {{ /* bulk file I/O, partial reads, read past EOF */
+        unsigned st = {(seed >> 8) & 0xffffffff}u;
+        size_t n = {n_bulk};
+        FILE *f = fopen("/scratch/libc-dyn.dat", "w");
+        if (!f) {{ printf("D fopen-w-failed\\n"); return 92; }}
+        unsigned char buf[{chunk}];
+        size_t written = 0;
+        while (written < n) {{
+            size_t k = n - written < {chunk} ? n - written : {chunk};
+            for (size_t i = 0; i < k; i++) {{
+                st = st * 1103515245u + 12345u;
+                buf[i] = (unsigned char)(st >> 20);
+            }}
+            if (fwrite(buf, 1, k, f) != k) {{ printf("D fwrite-short\\n"); return 93; }}
+            written += k;
+        }}
+        fclose(f);
+        f = fopen("/scratch/libc-dyn.dat", "r");
+        if (!f) {{ printf("D fopen-r-failed\\n"); return 94; }}
+        unsigned long long sum = 0;
+        size_t got = 0;
+        while (got < n) {{
+            size_t k = fread(buf, 1, {chunk}, f);
+            if (k == 0) break;
+            for (size_t i = 0; i < k; i++) sum += buf[i];
+            got += k;
+        }}
+        int eof = fgetc(f);
+        printf("D file sum=%llu got=%zu eof=%d\\n", sum, got, eof);
+        fseek(f, 0, SEEK_SET);
+        int c = fgetc(f);
+        printf("D rewind first=%d\\n", c);
+        fclose(f);
+    }}
+    {{ /* dlopen libm, call cos; then a dlopen failure path */
+        void *h = dlopen("libm.so.6", RTLD_NOW);
+        if (!h) {{ printf("E dlopen-failed %s\\n", dlerror()); return 95; }}
+        double (*cosf)(double) = (double (*)(double))dlsym(h, "cos");
+        if (!cosf) {{ printf("E dlsym-failed\\n"); return 96; }}
+        printf("E cos %.17g\\n", cosf({dbl}));
+        void *h2 = dlopen("libnope.so.9", RTLD_NOW);
+        printf("F dlopen-missing %s\\n", h2 ? "loaded" : "failed");
+        if (h2) dlclose(h2);
+        dlclose(h);
+    }}
+    printf("G exit %d\\n", {exit_code});
+    return {exit_code};
+}}
+'''
+
+
+@milestone
+
+def libc_dynamic():
+    """A seeded dynamically linked C program (ld-linux, libc.so.6, libm for
+    dlopen) runs on rustkernel and prints what Linux prints, byte for byte."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = libc_dynamic_program(seed)
+    prog = TMP / "libc-dyn-prog"
+    subprocess.run([cc(), "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    # Every library ldd lists (plus libm for dlopen) goes into the initramfs at
+    # its real path, so the dynamic loader finds it like on Linux.
+    seen = set()
+    ldd = subprocess.run(["ldd", str(prog)], capture_output=True, text=True).stdout
+    paths = []
+    for l in ldd.splitlines():
+        for tok in l.split():
+            if tok.startswith("/"):
+                paths.append(tok)
+                break
+    paths += ["/lib/x86_64-linux-gnu/libm.so.6", "/lib64/libm.so.6"]
+    for p in paths:
+        q = pathlib.Path(p)
+        if p in seen or not q.exists():
+            continue
+        seen.add(p)
+        parts = p.strip("/").split("/")
+        for i in range(len(parts) - 1):
+            d = "/".join(parts[:i + 1])
+            if d not in seen:
+                seen.add(d)
+                extra.append((d, S_IFDIR | 0o755, None, None))
+        extra.append((p, S_IFREG | 0o755, q.read_bytes(), None))
+    init = build_program("exec_prog.c")
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(ran(rb, 'G exit', 'atexit fired'), "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "dynamic program output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
+def procfs_program(seed):
+    """A C source for milestone procfs, generated from the seed. Reads
+    /proc/self/* (comm, cmdline, stat state/threads, status Name/Uid/Gid/
+    Threads, exe/cwd/fd readlinks, sorted self dir), forks a named child and
+    reads /proc/<pid>/comm and its state, then lists /sys. Only stable values
+    are printed: no pids, addresses, times or dates."""
+    import random
+    r = random.Random(seed)
+    child_name = r.choice(["pchild", "psleeper", "pworker", "pchildx"])
+    nap_ms = 150 + r.randrange(4) * 50
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/mount.h>
+#include <time.h>
+#include <sys/wait.h>
+
+#define CHILD_NAME "{child_name}"
+#define NAP_MS {nap_ms}
+
+static int cmp_str(const void *a, const void *b) {{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}}
+
+static void read_small(const char *path, char *out, size_t n) {{
+    out[0] = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {{ snprintf(out, n, "<open-failed>"); return; }}
+    ssize_t k = read(fd, out, n - 1);
+    close(fd);
+    if (k < 0) k = 0;
+    out[k] = 0;
+}}
+
+static void rlink(const char *path, char *out, size_t n) {{
+    ssize_t k = readlink(path, out, n - 1);
+    if (k < 0) {{ snprintf(out, n, "<readlink-failed>"); return; }}
+    out[k] = 0;
+}}
+
+int main(void) {{
+    char buf[512];
+    /* The initramfs has no /proc or /sys mounted; mount them here so the same
+     * program works on Linux and rustkernel. The kernel must support mounting
+     * procfs and sysfs to pass this milestone. */
+    mount("proc", "/proc", "proc", 0, NULL);
+    mount("sysfs", "/sys", "sysfs", 0, NULL);
+    /* P: /proc/self basics */
+    read_small("/proc/self/comm", buf, sizeof buf);
+    buf[strcspn(buf, "\\n")] = 0;
+    printf("P comm %s\\n", buf);
+    read_small("/proc/self/cmdline", buf, sizeof buf);
+    for (char *p = buf; *p; p++) if (*p == 0) *p = ' ';
+    printf("P cmdline %s\\n", buf);
+    read_small("/proc/self/stat", buf, sizeof buf);
+    {{ /* state = field after last ')'; threads = field 20 */
+        char *sp = strrchr(buf, ')');
+        char state = '?', threads = '?';
+        if (sp) {{
+            sp += 2; /* "S " */
+            state = *sp;
+            int field = 3; /* state is field 3 */
+            for (char *q = sp; *q; q++) {{
+                if (*q == ' ') field++;
+                if (field == 20 && *q != ' ') {{ threads = *q; break; }}
+            }}
+        }}
+        printf("P stat state=%c threads=%c\\n", state, threads);
+    }}
+    {{ /* status: Name/Uid/Gid/Threads lines */
+        FILE *f = fopen("/proc/self/status", "r");
+        if (!f) printf("P status open-failed\\n");
+        else {{
+            char line[256];
+            while (fgets(line, sizeof line, f)) {{
+                if (!strncmp(line, "Name:", 5) || !strncmp(line, "Uid:", 4) ||
+                    !strncmp(line, "Gid:", 4) || !strncmp(line, "Threads:", 8))
+                    fputs(line, stdout);
+            }}
+            fclose(f);
+        }}
+    }}
+    rlink("/proc/self/exe", buf, sizeof buf); printf("P exe %s\\n", buf);
+    rlink("/proc/self/cwd", buf, sizeof buf); printf("P cwd %s\\n", buf);
+    rlink("/proc/self/fd/1", buf, sizeof buf); printf("P fd1 %s\\n", buf);
+    {{ /* sorted listing of /proc/self */
+        DIR *d = opendir("/proc/self");
+        if (!d) printf("P selfdir open-failed\\n");
+        else {{
+            char *names[64]; int n = 0;
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL && n < 64) names[n++] = strdup(e->d_name);
+            closedir(d);
+            qsort(names, n, sizeof(char *), cmp_str);
+            printf("P selfdir");
+            for (int i = 0; i < n; i++) printf(" %s", names[i]);
+            printf("\\n");
+        }}
+    }}
+    /* Q: a named child, read through /proc/<pid> */
+    int qpipe[2];
+    if (pipe(qpipe) != 0) return 96;
+    pid_t p = fork();
+    if (p == 0) {{
+        close(qpipe[0]);
+        prctl(PR_SET_NAME, CHILD_NAME, 0, 0, 0);
+        struct timespec ts = {{ NAP_MS / 1000, (NAP_MS % 1000) * 1000000L }};
+        nanosleep(&ts, NULL);
+        char c = 'k';
+        ssize_t w = write(qpipe[1], &c, 1);
+        (void)w;
+        close(qpipe[1]);
+        for (;;) pause(); /* stay alive and sleeping until the parent kills us */
+    }}
+    close(qpipe[1]);
+    {{ char c; ssize_t n = read(qpipe[0], &c, 1); (void)n; }}
+    close(qpipe[0]);
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/comm", (int)p);
+    read_small(path, buf, sizeof buf);
+    buf[strcspn(buf, "\\n")] = 0;
+    printf("Q childcomm %s\\n", buf);
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)p);
+    /* The child writes the pipe then calls pause(); poll its state until it is
+     * observably S so the printed state is deterministic on both sides. */
+    char cstate = '?';
+    for (int tries = 0; tries < 400; tries++) {{
+        read_small(path, buf, sizeof buf);
+        char *sp = strrchr(buf, ')');
+        cstate = sp ? *(sp + 2) : '?';
+        if (cstate == 'S') break;
+        struct timespec ts = {{ 0, 5 * 1000000L }};
+        nanosleep(&ts, NULL);
+    }}
+    printf("Q childstate %c\\n", cstate);
+    int status;
+    kill(p, SIGKILL);
+    wait4(p, &status, 0, NULL);
+    /* R: /sys basics */
+    {{
+        DIR *d = opendir("/sys");
+        if (!d) printf("R sysdir open-failed\\n");
+        else {{
+            char *names[32]; int n = 0;
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL && n < 32) names[n++] = strdup(e->d_name);
+            closedir(d);
+            qsort(names, n, sizeof(char *), cmp_str);
+            printf("R sysdir");
+            for (int i = 0; i < n; i++) printf(" %s", names[i]);
+            printf("\\n");
+        }}
+    }}
+    printf("Z done\\n");
+    return 0;
+}}
+'''
+
+
+@milestone
+def procfs():
+    """A seeded glibc-static program reads /proc/self/*, /proc/<pid>/* and /sys
+    and prints what Linux prints, byte for byte. The kernel needs procfs and a
+    minimal sysfs to pass."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = procfs_program(seed)
+    prog = TMP / "proc-prog"
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
+    init = build_program("exec_prog.c")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None),
+             ("proc", S_IFDIR | 0o755, None, None),
+             ("sys", S_IFDIR | 0o755, None, None)]
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(rb is not None and "Z done" in rb, "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "procfs output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
 def preempt_timer_program(seed):
@@ -595,6 +1488,7 @@ def preempt_timer():
     return [(rb is not None, "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "preempt-timer output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
 
 
 def cmd_milestone(args):
