@@ -16,7 +16,7 @@ const RESOLVE_VALID: u32 =
     RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS | RESOLVE_BENEATH | RESOLVE_IN_ROOT;
 
 pub fn call(args: &Args) -> isize {
-    let dirfd = args.a0 as i64;
+    let dirfd = args.a0 as i32 as i64;
     let path_ptr = args.a1;
     let how_ptr = args.a2;
     let size = args.a3;

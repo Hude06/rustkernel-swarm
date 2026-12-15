@@ -6,7 +6,7 @@
 use alloc::vec;
 
 use crate::fs::vfs::{InodeKind, S_IFLNK};
-use crate::syscall::{errno::*, proc, Args};
+use crate::syscall::{at, errno::*, proc, Args};
 use crate::uaccess;
 
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
@@ -15,7 +15,7 @@ const AT_REMOVEDIR: u32 = 0x200;
 const VALID: u32 = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_REMOVEDIR | 0x800; // AT_NO_AUTOMOUNT
 
 pub fn call(args: &Args) -> isize {
-    let dirfd = args.a0 as i64;
+    let dirfd = args.a0 as i32 as i64;
     let path_ptr = args.a1;
     let stat_ptr = args.a2;
     let flags = args.a3 as u32;
@@ -36,15 +36,8 @@ pub fn call(args: &Args) -> isize {
             } else {
                 return Err(ENOENT);
             }
-        } else if path.starts_with('/') {
-            path.clone()
         } else {
-            let mut s = p.cwd.clone();
-            if !s.ends_with('/') {
-                s.push('/');
-            }
-            s.push_str(&path);
-            s
+            at::abs_path(p, dirfd, &path)?
         };
         let nofollow = flags & AT_SYMLINK_NOFOLLOW != 0 || flags & AT_REMOVEDIR != 0;
         let inode = match vfs_resolve(&p, &full, nofollow) {
