@@ -1,8 +1,17 @@
 //! stat(2), x86-64 syscall 4. Linux: https://man7.org/linux/man-pages/man2/stat.2.html
-//! Stub: returns -ENOSYS. Its parity item is `stat` (ref/sysfuzz/gen/stat.c, if listed).
+//!
+//! stat(path, buf) == newfstatat(AT_FDCWD, path, buf, 0).
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+use super::newfstatat;
+
+pub fn call(args: &Args) -> isize {
+    newfstatat::call(&Args {
+        a0: crate::syscall::proc::AT_FDCWD as usize,
+        a1: args.a0,
+        a2: args.a1,
+        a3: 0,
+        ..Default::default()
+    })
 }

@@ -7,7 +7,10 @@ use crate::syscall::{errno::*, proc, Args};
 const VALID_FLAGS: u32 = O_CREAT | O_EXCL | O_TRUNC | 0o1 | 0o2 | 0o4000 | 0o2000 | 0o2000000 | 0o200000 | O_NOFOLLOW;
 
 pub fn call(args: &Args) -> isize {
-    let dirfd = args.a0 as i64;
+    // dirfd is an int: the upper 32 bits of rdi are undefined at the syscall
+    // instruction, so truncate to i32 before comparing with AT_FDCWD (as
+    // Linux does).
+    let dirfd = args.a0 as i32 as i64;
     let path_ptr = args.a1;
     let flags = args.a2 as u32;
     let mode = args.a3 as u32;
