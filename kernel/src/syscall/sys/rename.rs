@@ -1,8 +1,18 @@
 //! rename(2), x86-64 syscall 82. Linux: https://man7.org/linux/man-pages/man2/rename.2.html
-//! Stub: returns -ENOSYS. Its parity item is `rename` (ref/sysfuzz/gen/rename.c, if listed).
+//!
+//! renameat(AT_FDCWD, old, AT_FDCWD, new, 0).
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::fs::vfs;
+use crate::syscall::{proc, Args};
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    let old = match proc::user_path(args.a0) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let new = match proc::user_path(args.a1) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    proc::with(|p| vfs::rename(&p.root, &old, &new).map(|_| 0).unwrap_or_else(|e| -e))
 }
