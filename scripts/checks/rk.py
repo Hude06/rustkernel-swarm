@@ -87,6 +87,18 @@ def build_program(src, defines=()):
     return out
 
 
+def build_glibc_program(src, static=True, defines=()):
+    """A glibc program from ref/programs/<src>.c (phase-2 milestones: real libc)."""
+    out = TMP / (pathlib.Path(src).stem + ".glibc.elf")
+    cmd = [cc(), "-O1", "-w"]
+    if static:
+        cmd.append("-static")
+    cmd += [f"-D{d}" for d in defines]
+    cmd += ["-o", str(out), str(ROOT / "ref" / "programs" / src)]
+    subprocess.run(cmd, check=True)
+    return out
+
+
 def build_kernel():
     """cargo build --release --offline. Returns (ELF path, None) or (None, error text)."""
     env = dict(os.environ)
@@ -379,6 +391,26 @@ BUSYBOX_APPLETS = ["sh", "cat", "echo", "grep", "head", "ls", "mkdir", "printf",
 
 
 @milestone
+def signals():
+    """A seeded glibc-static program exercises signal delivery; output must equal Linux's."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    init = build_glibc_program("signals.c", defines=(f"SEED={seed}",))
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    ref = qemu("ref", initramfs(init), 120)
+    cand = qemu("cand", initramfs(init), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@sig\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(ran(rb, "depth_max="), "Linux ran the signal tests (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "signal output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
+@milestone
 def busybox_sh():
     """busybox sh runs a seeded script (pipes, loops, files) and prints what Linux prints."""
     seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
@@ -591,74 +623,157 @@ BUSYBOX_APPLET_LINKS = sorted(set(BUSYBOX_APPLETS + [
 def applet_script(seed):
     """A seeded shell script exercising 40+ busybox applets (task check-busybox-applets).
 
-    Every line's output is deterministic on Linux: no dates, pids, addresses or times;
-    readdir order is normalized with sort; gzip uses -n (no mtime)."""
+    v2: the script is a pool of self-contained blocks. Their order is shuffled from the
+    seed and many blocks pick a seeded variant, so the check exercises a different shape
+    per run instead of one fixed skeleton. Every block creates its own input files with
+    unique names, so any order works. Every line's output is deterministic on Linux: no
+    dates, pids, addresses or times; readdir order is normalized with sort; gzip uses -n
+    (no mtime)."""
     import random
     r = random.Random(seed)
-    words = r.sample(["pear", "fig", "kiwi", "mango", "plum", "date", "lime"], 5)
-    nums = [r.randint(-99, 99) for _ in range(10)]
+    blocks = []
+
+    # awk: seeded csv rows, column sum and numbered head
     rows = [f"{r.choice(['a', 'b', 'c', 'd'])},{r.randint(0, 99)}" for _ in range(4)]
-    L = ["set -u", "cd /scratch", "trap 'echo trap-exit' EXIT",
-         "printf '%s\\n' " + " ".join(f"'{w}'" for w in words) + " > fruits.txt",
-         "printf '%s\\n' " + " ".join(f"'{x}'" for x in rows) + " > csv.txt",
-         # awk
-         "awk -F, '{s+=$2} END{print s}' csv.txt",
-         "awk '{print NR, $0}' fruits.txt | head -n 3",
-         # cut
-         "cut -d, -f1 csv.txt | sort",
-         # sort -n / -r / -u
-         "printf '%s\\n' " + " ".join(str(n) for n in nums) + " | sort -n | tr '\\n' ' '; echo",
-         "printf '%s\\n' " + " ".join(str(n) for n in nums) + " | sort -rn | head -n 3",
-         "printf '%s\\n' " + " ".join(str(abs(n)) for n in nums) + " | sort -u | tr '\\n' ' '; echo",
-         # uniq -c
-         "printf '%s\\n' aa aa bb bb bb cc | sort | uniq -c",
-         # tail, od
-         "tail -n 2 fruits.txt",
-         "printf 'AB\\0CD' | od -c",
-         # md5sum / sha256sum
-         "md5sum csv.txt; sha256sum csv.txt",
-         # gzip / gunzip round trip (-n: no timestamp)
-         "gzip -n -c csv.txt | gunzip | diff - csv.txt && echo gzip-ok",
-         # tar create / list / extract
-         "mkdir -p td/sub; touch td/a.txt td/b.txt td/sub/c.txt",
-         "tar cf td.tar td; tar tf td.tar | sort",
-         "mkdir td2; tar xf td.tar -C td2; diff -r td td2/td && echo tar-ok",
-         # diff / cmp
-         "printf 'x\\ny\\n' > d1; printf 'x\\ny\\nz\\n' > d2",
-         'diff d1 d2; echo "diff=$?"',
-         'cmp d1 d2; echo "cmp=$?"',
-         "diff d1 d1 && echo diff-same",
-         # expr
-         "expr 3 + 4; expr 6 \\* 7; expr length \"hello world\"; expr 10 / 3",
-         # basename / dirname
-         "basename /usr/bin/prog.sh .sh; basename /a/b/; dirname /a/b/c.txt",
-         # test / [ and true / false
-         "[ 5 -gt 3 ]; echo \"gt=$?\"; [ -d td ] && echo dir-yes; [ ! -e nofile ] && echo no-nofile",
-         "true && echo t-yes; false || echo f-no",
-         # find
-         "mkdir -p find/a/b find/c; touch find/top find/a/x find/a/b/y find/c/z",
-         "find find -type f | sort",
-         "find find -name y | sort",
-         # xargs
-         "printf '%s\\n' 1 2 3 4 5 | xargs -n2 echo",
-         "echo a b c | xargs echo X",
-         # ln -s, readlink, realpath
-         "ln -s csv.txt clink; readlink clink; realpath clink",
-         # cp -r, mv, rm -r
-         "cp -r td tdcopy; diff -r td tdcopy && echo cp-ok",
-         "mv csv.txt data.csv; test -f data.csv && echo mv-ok",
-         "rm -rf tdcopy; test ! -e tdcopy && echo rm-ok",
-         # chmod, stat
-         "chmod 640 data.csv; stat -c '%a %F %s' data.csv; stat -c '%s %a %F' fruits.txt",
-         # env
-         "env | sort",
-         # nested functions
-         'outer() { inner() { echo "inner $1"; }; inner go; echo "outer end"; }; outer run',
-         # here-documents (quoted and expanding)
-         "cat <<'EOT'\nline-one\nline-two\nEOT",
-         "v=$(( 2 + 3 )); cat <<EOT\nsum=$v\nEOT",
-         # case
-         "for k in a b zz; do case $k in a) echo case-a;; b) echo case-b;; *) echo case-other;; esac; done"]
+    blocks.append(("awk", [
+        "printf '%s\\n' " + " ".join(f"'{x}'" for x in rows) + " > aw.csv",
+        "awk -F, '{s+=$2} END{print s}' aw.csv",
+        "awk '{print NR, $0}' aw.csv | head -n 3"]))
+
+    # cut over its own file
+    blocks.append(("cut", [
+        "printf '%s\\n' 'x,1' 'y,2' 'z,3' | cut -d, -f1 | sort"]))
+
+    # sort: seeded numbers, seeded variant
+    nums = [r.randint(-99, 99) for _ in range(10)]
+    sv = r.choice(["n", "rn", "u"])
+    if sv == "n":
+        sort_line = ("printf '%s\\n' " + " ".join(str(n) for n in nums)
+                     + " | sort -n | tr '\\n' ' '; echo")
+    elif sv == "rn":
+        sort_line = ("printf '%s\\n' " + " ".join(str(n) for n in nums)
+                     + " | sort -rn | head -n 3")
+    else:
+        sort_line = ("printf '%s\\n' " + " ".join(str(abs(n)) for n in nums)
+                     + " | sort -u | tr '\\n' ' '; echo")
+    blocks.append((f"sort-{sv}", [sort_line]))
+
+    # uniq -c over seeded repeats
+    ulet = r.choice(["aa", "bb", "cc", "dd"])
+    blocks.append(("uniq", [
+        f"printf '%s\\n' {ulet} {ulet} aa bb bb cc | sort | uniq -c"]))
+
+    # tail with a seeded count, od
+    blocks.append(("tail-od", [
+        "printf '%s\\n' p q r s t > t5.txt",
+        f"tail -n {r.randint(1, 3)} t5.txt",
+        "printf 'AB\\0CD' | od -c"]))
+
+    # md5sum / sha256sum over seeded content
+    mwords = r.sample(["pear", "fig", "kiwi", "mango", "plum"], 3)
+    blocks.append(("hash", [
+        "printf '%s\\n' " + " ".join(f"'{w}'" for w in mwords) + " > h.txt",
+        "md5sum h.txt; sha256sum h.txt"]))
+
+    # gzip / gunzip round trip (-n: no timestamp)
+    blocks.append(("gzip", [
+        "printf '%s\\n' g1 g2 g3 > g.txt",
+        "gzip -n -c g.txt | gunzip | diff - g.txt && echo gzip-ok"]))
+
+    # tar create / list / extract over a seeded tree
+    nsub = r.randint(1, 3)
+    tar_lines = ["mkdir -p td/sub"]
+    for i in range(nsub):
+        tar_lines.append(f"touch td/f{i}.txt td/sub/s{i}.txt")
+    tar_lines += ["tar cf td.tar td", "tar tf td.tar | sort",
+                  "mkdir td2; tar xf td.tar -C td2; diff -r td td2/td && echo tar-ok"]
+    blocks.append(("tar", tar_lines))
+
+    # diff / cmp with seeded content
+    d1 = [f"l{i}" for i in range(r.randint(2, 4))]
+    d2 = d1 + [f"extra{r.randint(0, 9)}"]
+    blocks.append(("diff-cmp", [
+        "printf '%s\\n' " + " ".join(f"'{x}'" for x in d1) + " > d1",
+        "printf '%s\\n' " + " ".join(f"'{x}'" for x in d2) + " > d2",
+        'diff d1 d2; echo "diff=$?"',
+        'cmp d1 d2; echo "cmp=$?"',
+        "diff d1 d1 && echo diff-same"]))
+
+    # expr with seeded operands
+    a, b = r.randint(1, 20), r.randint(1, 9)
+    ew = r.choice(["hello", "world", "pi", "xyz"])
+    blocks.append(("expr", [
+        f"expr {a} + {b}; expr {a} \\* {b}; expr length \"{ew}\"; expr {a * b} / {b}"]))
+
+    # basename / dirname with seeded paths
+    bp = r.choice(["/usr/bin/prog.sh", "/opt/tool.bin", "/a/b/c"])
+    blocks.append(("basename-dirname", [
+        f"basename {bp} .sh; basename /a/b/; dirname {bp}/d.txt"]))
+
+    # test / [ and true / false with seeded numbers
+    x, y = r.randint(0, 9), r.randint(0, 9)
+    blocks.append(("test", [
+        f"[ {x} -gt {y} ]; echo \"gt=$?\"; mkdir -p tdir; [ -d tdir ] && echo dir-yes; "
+        "[ ! -e nofile ] && echo no-nofile",
+        "true && echo t-yes; false || echo f-no"]))
+
+    # find over a seeded tree
+    fsub = r.sample(["x", "y", "z"], 2)
+    blocks.append(("find", [
+        "mkdir -p find/a/b find/c; touch find/top find/a/x find/a/b/" + fsub[0]
+        + " find/c/" + fsub[1],
+        "find find -type f | sort",
+        "find find -name " + fsub[0] + " | sort"]))
+
+    # xargs with a seeded width
+    nx = r.choice([2, 3])
+    blocks.append(("xargs", [
+        f"printf '%s\\n' 1 2 3 4 5 6 | xargs -n{nx} echo",
+        "echo a b c | xargs echo X"]))
+
+    # ln -s, readlink, realpath with seeded names
+    blocks.append(("ln", [
+        "printf 'L\\n' > lnsrc.txt; ln -s lnsrc.txt lnk; readlink lnk; realpath lnk"]))
+
+    # cp -r, mv, rm -r
+    blocks.append(("cp-mv-rm", [
+        "mkdir -p cm/src; touch cm/src/1 cm/src/2; cp -r cm cmcopy; "
+        "diff -r cm cmcopy && echo cp-ok",
+        "mv cm/src/1 cm/src/one; test -f cm/src/one && echo mv-ok",
+        "rm -rf cmcopy; test ! -e cmcopy && echo rm-ok"]))
+
+    # chmod, stat with a seeded mode
+    mode = r.choice(["640", "600", "755"])
+    blocks.append(("chmod-stat", [
+        f"printf 's\\n' > cs.txt; chmod {mode} cs.txt; "
+        "stat -c '%a %F %s' cs.txt; stat -c '%s %a %F' cs.txt"]))
+
+    # env
+    blocks.append(("env", ["env | sort"]))
+
+    # nested functions
+    fa = r.choice(["go", "run", "exec"])
+    blocks.append(("funcs", [
+        f'outer() {{ inner() {{ echo "inner $1"; }}; inner {fa}; echo "outer end"; }}; outer {fa}']))
+
+    # here-documents (quoted and expanding)
+    hl = [f"h{i}" for i in range(r.randint(2, 3))]
+    hv = r.randint(1, 9)
+    blocks.append(("heredoc", [
+        "cat <<'EOT'\n" + "\n".join(hl) + "\nEOT",
+        f"v=$(( {hv} + 3 )); cat <<EOT\nsum=$v\nEOT"]))
+
+    # case over seeded words
+    cw = r.sample(["a", "b", "zz", "qq"], 3)
+    blocks.append(("case", [
+        "for k in " + " ".join(cw)
+        + "; do case $k in a) echo case-a;; b) echo case-b;; *) echo case-other;; esac; done"]))
+
+    r.shuffle(blocks)
+    L = ["set -u", "cd /scratch", "trap 'echo trap-exit' EXIT"]
+    for name, lines in blocks:
+        L.append(f"echo '== {name}'")
+        L.extend(lines)
     return "\n".join(L) + "\n"
 
 
@@ -1091,6 +1206,270 @@ def libc_dynamic():
     rb, cb = body(ref), body(cand)
     return [(ran(rb, 'G exit', 'atexit fired'), "Linux ran the program (harness self-check)", ref[-800:]),
             (cb is not None and cb == rb, "dynamic program output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
+@milestone
+def pthreads():
+    """A seeded static glibc pthreads program (clone threads, TLS, pthread_once,
+    barrier, mutex/condvar phases, rwlock, pthread_kill+sigwaitinfo, a detached
+    thread) runs on rustkernel and prints what Linux prints, byte for byte.
+    Every value is stored per thread and printed by main in creation order, so
+    the output is deterministic regardless of scheduling."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    prog = TMP / "pthreads-prog"
+    src = (ROOT / "ref" / "programs" / "pthreads.c").read_text()
+    subprocess.run([cc(), "-static", "-pthread", "-O1", "-x", "c", f"-DSEED={seed}",
+                    "-o", str(prog), "-"], input=src, text=True, check=True)
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None)]
+    init = build_program("exec_prog.c")
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(ran(rb, 'PT-DONE'), "Linux ran the pthreads program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "pthreads program output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
+def cmd_milestone(args):
+    name = args[0]
+    if name not in MILESTONES:
+        raise SystemExit(f"unknown milestone {name}; known: {', '.join(MILESTONES)}")
+    return tap(MILESTONES[name]())
+
+
+def cmd_coverage(_args):
+    """Prints JSON: syscalls in ref/syscall_64.tbl, which have a generator, which swarm.yaml excludes."""
+    names = []
+    for line in (ROOT / "ref" / "syscall_64.tbl").read_text().splitlines():
+        f = line.split()
+        if f and not line.startswith("#") and f[1] != "x32":
+            names.append(f[2])
+    gens = generators()
+    print(json.dumps({"syscalls": len(names), "with_generator": sorted(n for n in names if n in gens),
+                      "without": sorted(n for n in names if n not in gens)}))
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 2
+    cmd, args = sys.argv[1], sys.argv[2:]
+    fn = {"selftest": cmd_selftest, "diff-gen": cmd_diff_gen, "diff-run": cmd_diff_run, "diff": cmd_diff,
+          "milestone": cmd_milestone, "coverage": cmd_coverage, "boot": cmd_boot}.get(cmd)
+    if not fn:
+        print(__doc__)
+        return 2
+    try:
+        return fn(args)
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+def procfs_program(seed):
+    """A C source for milestone procfs, generated from the seed. Reads
+    /proc/self/* (comm, cmdline, stat state/threads, status Name/Uid/Gid/
+    Threads, exe/cwd/fd readlinks, sorted self dir), forks a named child and
+    reads /proc/<pid>/comm and its state, then lists /sys. Only stable values
+    are printed: no pids, addresses, times or dates."""
+    import random
+    r = random.Random(seed)
+    child_name = r.choice(["pchild", "psleeper", "pworker", "pchildx"])
+    nap_ms = 150 + r.randrange(4) * 50
+    return f'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/mount.h>
+#include <time.h>
+#include <sys/wait.h>
+
+#define CHILD_NAME "{child_name}"
+#define NAP_MS {nap_ms}
+
+static int cmp_str(const void *a, const void *b) {{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}}
+
+static void read_small(const char *path, char *out, size_t n) {{
+    out[0] = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {{ snprintf(out, n, "<open-failed>"); return; }}
+    ssize_t k = read(fd, out, n - 1);
+    close(fd);
+    if (k < 0) k = 0;
+    out[k] = 0;
+}}
+
+static void rlink(const char *path, char *out, size_t n) {{
+    ssize_t k = readlink(path, out, n - 1);
+    if (k < 0) {{ snprintf(out, n, "<readlink-failed>"); return; }}
+    out[k] = 0;
+}}
+
+int main(void) {{
+    char buf[512];
+    /* The initramfs has no /proc or /sys mounted; mount them here so the same
+     * program works on Linux and rustkernel. The kernel must support mounting
+     * procfs and sysfs to pass this milestone. */
+    mount("proc", "/proc", "proc", 0, NULL);
+    mount("sysfs", "/sys", "sysfs", 0, NULL);
+    /* P: /proc/self basics */
+    read_small("/proc/self/comm", buf, sizeof buf);
+    buf[strcspn(buf, "\\n")] = 0;
+    printf("P comm %s\\n", buf);
+    read_small("/proc/self/cmdline", buf, sizeof buf);
+    for (char *p = buf; *p; p++) if (*p == 0) *p = ' ';
+    printf("P cmdline %s\\n", buf);
+    read_small("/proc/self/stat", buf, sizeof buf);
+    {{ /* state = field after last ')'; threads = field 20 */
+        char *sp = strrchr(buf, ')');
+        char state = '?', threads = '?';
+        if (sp) {{
+            sp += 2; /* "S " */
+            state = *sp;
+            int field = 3; /* state is field 3 */
+            for (char *q = sp; *q; q++) {{
+                if (*q == ' ') field++;
+                if (field == 20 && *q != ' ') {{ threads = *q; break; }}
+            }}
+        }}
+        printf("P stat state=%c threads=%c\\n", state, threads);
+    }}
+    {{ /* status: Name/Uid/Gid/Threads lines */
+        FILE *f = fopen("/proc/self/status", "r");
+        if (!f) printf("P status open-failed\\n");
+        else {{
+            char line[256];
+            while (fgets(line, sizeof line, f)) {{
+                if (!strncmp(line, "Name:", 5) || !strncmp(line, "Uid:", 4) ||
+                    !strncmp(line, "Gid:", 4) || !strncmp(line, "Threads:", 8))
+                    fputs(line, stdout);
+            }}
+            fclose(f);
+        }}
+    }}
+    rlink("/proc/self/exe", buf, sizeof buf); printf("P exe %s\\n", buf);
+    rlink("/proc/self/cwd", buf, sizeof buf); printf("P cwd %s\\n", buf);
+    rlink("/proc/self/fd/1", buf, sizeof buf); printf("P fd1 %s\\n", buf);
+    {{ /* sorted listing of /proc/self */
+        DIR *d = opendir("/proc/self");
+        if (!d) printf("P selfdir open-failed\\n");
+        else {{
+            char *names[64]; int n = 0;
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL && n < 64) names[n++] = strdup(e->d_name);
+            closedir(d);
+            qsort(names, n, sizeof(char *), cmp_str);
+            printf("P selfdir");
+            for (int i = 0; i < n; i++) printf(" %s", names[i]);
+            printf("\\n");
+        }}
+    }}
+    /* Q: a named child, read through /proc/<pid> */
+    int qpipe[2];
+    if (pipe(qpipe) != 0) return 96;
+    pid_t p = fork();
+    if (p == 0) {{
+        close(qpipe[0]);
+        prctl(PR_SET_NAME, CHILD_NAME, 0, 0, 0);
+        struct timespec ts = {{ NAP_MS / 1000, (NAP_MS % 1000) * 1000000L }};
+        nanosleep(&ts, NULL);
+        char c = 'k';
+        ssize_t w = write(qpipe[1], &c, 1);
+        (void)w;
+        close(qpipe[1]);
+        for (;;) pause(); /* stay alive and sleeping until the parent kills us */
+    }}
+    close(qpipe[1]);
+    {{ char c; ssize_t n = read(qpipe[0], &c, 1); (void)n; }}
+    close(qpipe[0]);
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/comm", (int)p);
+    read_small(path, buf, sizeof buf);
+    buf[strcspn(buf, "\\n")] = 0;
+    printf("Q childcomm %s\\n", buf);
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)p);
+    /* The child writes the pipe then calls pause(); poll its state until it is
+     * observably S so the printed state is deterministic on both sides. */
+    char cstate = '?';
+    for (int tries = 0; tries < 400; tries++) {{
+        read_small(path, buf, sizeof buf);
+        char *sp = strrchr(buf, ')');
+        cstate = sp ? *(sp + 2) : '?';
+        if (cstate == 'S') break;
+        struct timespec ts = {{ 0, 5 * 1000000L }};
+        nanosleep(&ts, NULL);
+    }}
+    printf("Q childstate %c\\n", cstate);
+    int status;
+    kill(p, SIGKILL);
+    wait4(p, &status, 0, NULL);
+    /* R: /sys basics */
+    {{
+        DIR *d = opendir("/sys");
+        if (!d) printf("R sysdir open-failed\\n");
+        else {{
+            char *names[32]; int n = 0;
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL && n < 32) names[n++] = strdup(e->d_name);
+            closedir(d);
+            qsort(names, n, sizeof(char *), cmp_str);
+            printf("R sysdir");
+            for (int i = 0; i < n; i++) printf(" %s", names[i]);
+            printf("\\n");
+        }}
+    }}
+    printf("Z done\\n");
+    return 0;
+}}
+'''
+
+
+@milestone
+def procfs():
+    """A seeded glibc-static program reads /proc/self/*, /proc/<pid>/* and /sys
+    and prints what Linux prints, byte for byte. The kernel needs procfs and a
+    minimal sysfs to pass."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = procfs_program(seed)
+    prog = TMP / "proc-prog"
+    subprocess.run([cc(), "-static", "-O1", "-x", "c", "-o", str(prog), "-"], input=src, text=True, check=True)
+    init = build_program("exec_prog.c")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/prog", S_IFREG | 0o755, prog.read_bytes(), None),
+             ("proc", S_IFDIR | 0o755, None, None),
+             ("sys", S_IFDIR | 0o755, None, None)]
+    ref = qemu("ref", initramfs(init, extra), 120)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", initramfs(init, extra), 120, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    return [(rb is not None and "Z done" in rb, "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "procfs output matches Linux byte for byte",
              f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
 
 
