@@ -22,7 +22,7 @@ pub fn call(args: &Args) -> isize {
         return -EINVAL;
     }
     let _ = name;
-    let inode = vfs::inode(InodeKind::File, S_IFREG | 0o600);
+    let inode = vfs::inode(InodeKind::File, S_IFREG | 0o777);
     let fd = proc::with(|p| p.fds.insert(OpenFile::new(inode, O_RDWR)));
     fd as isize
 }

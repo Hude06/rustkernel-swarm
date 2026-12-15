@@ -115,6 +115,7 @@ syscall_entry:
        a0+48 a1+56 a2+64 a3+72 a4+80 a5+88, rflags+96 rip+104 nr+112 rsp+120 */
     mov rdi, [rsp + 112]   /* nr   */
     lea rsi, [rsp + 48]    /* Args */
+    mov [rip + {frame}], rsp /* frame base for rt_sigreturn */
     call {dispatch}
     mov [rsp + 112], rax   /* return value over the saved nr */
     .global syscall_exit
@@ -166,8 +167,28 @@ context_switch:
     "#,
     dispatch = sym crate::syscall::table::dispatch,
     user_rsp = sym SYSCALL_USER_RSP,
+    frame = sym SYSCALL_FRAME,
     kstack_top = sym SYSCALL_KSTACK_TOP,
 );
+
+/// The kernel frame `syscall_entry` built for the current syscall: the
+/// saved user RIP is at +104 and the saved user RSP at +120. rt_sigreturn
+/// patches them in place.
+#[no_mangle]
+static mut SYSCALL_FRAME: u64 = 0;
+
+/// The current syscall's kernel frame base (see SYSCALL_FRAME).
+pub fn syscall_frame() -> usize {
+    // SAFETY: single CPU; only syscall_entry writes this, and we read it
+    // while dispatch runs on that very frame.
+    unsafe { SYSCALL_FRAME as usize }
+}
+
+/// The user RSP the current syscall trapped with.
+pub fn user_rsp() -> u64 {
+    // SAFETY: single CPU; only syscall_entry writes this.
+    unsafe { SYSCALL_USER_RSP }
+}
 
 /// Scratch slot for the user RSP between `syscall` and the switch to the
 /// ring-0 stack. Only touched by `syscall_entry`, with IF clear.

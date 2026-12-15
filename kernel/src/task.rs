@@ -397,12 +397,35 @@ fn user_strings(ptr: usize) -> Result<Vec<Vec<u8>>, isize> {
         if p == 0 {
             return Ok(out);
         }
-        let s = crate::syscall::proc::user_path(p as usize)?;
+        let s = exec_string(p as usize)?;
         total += s.len() + 1 + 8;
         if total > 2 * 1024 * 1024 {
             return Err(E2BIG);
         }
-        out.push(s.into_bytes());
+        out.push(s);
+    }
+}
+
+/// One exec argv/envp string: Linux allows up to MAX_ARG_STRLEN (32 pages);
+/// a longer single string is E2BIG, not ENAMETOOLONG.
+fn exec_string(ptr: usize) -> Result<Vec<u8>, isize> {
+    const MAX_ARG_STRLEN: usize = 32 * 4096;
+    let mut v = Vec::new();
+    let mut i = 0;
+    loop {
+        let mut b = [0u8; 1];
+        let r = crate::uaccess::copy_from_user(b.as_mut_ptr(), ptr + i, 1);
+        if r != 0 {
+            return Err(EFAULT);
+        }
+        if b[0] == 0 {
+            return Ok(v);
+        }
+        v.push(b[0]);
+        i += 1;
+        if i > MAX_ARG_STRLEN {
+            return Err(E2BIG);
+        }
     }
 }
 
@@ -431,11 +454,17 @@ pub fn execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> isize {
 
 /// Look up `path`, check it can be executed and return its bytes.
 fn read_executable(path: &str) -> Result<Vec<u8>, isize> {
-    use crate::fs::vfs::InodeKind;
     let ino = crate::syscall::proc::with(|p| {
         let full = crate::syscall::proc::absolute(p, path);
         crate::fs::vfs::resolve_e(&p.root, &full)
     })?;
+    exec_bytes(&ino)
+}
+
+/// The executable bytes of an already-resolved inode: a directory or a file
+/// without any execute bit is EACCES, as Linux reports for exec.
+fn exec_bytes(ino: &crate::fs::vfs::InodeRef) -> Result<Vec<u8>, isize> {
+    use crate::fs::vfs::InodeKind;
     let i = ino.borrow();
     match i.kind {
         InodeKind::Dir => return Err(EACCES),
@@ -448,8 +477,67 @@ fn read_executable(path: &str) -> Result<Vec<u8>, isize> {
     Ok(i.data.clone())
 }
 
+/// execveat(dfd, pathname, argv, envp, flags): like execve but the path is
+/// resolved against `dfd` (or, with AT_EMPTY_PATH and an empty pathname, the
+/// fd itself — e.g. a memfd).
+pub fn execveat(dfd: i64, path_ptr: usize, argv_ptr: usize, envp_ptr: usize, flags: u32) -> isize {
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    let pathname = match crate::syscall::proc::user_path(path_ptr) {
+        Ok(p) => p,
+        Err(e) => return -e,
+    };
+    let argv = match user_strings(argv_ptr) {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    let envp = match user_strings(envp_ptr) {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    if flags & !AT_EMPTY_PATH != 0 {
+        return -EINVAL;
+    }
+    let (data, name) = match crate::syscall::proc::with(|p| -> Result<(Vec<u8>, String), isize> {
+        if pathname.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(ENOENT);
+            }
+            let of = p.fds.get(dfd as u32).ok_or(EBADF)?;
+            let ino = of.inode.clone();
+            return Ok((exec_bytes(&ino)?, String::from("<execveat>")));
+        }
+        if pathname.starts_with('/') {
+            let ino = crate::fs::vfs::resolve_e(&p.root, &pathname)?;
+            return Ok((exec_bytes(&ino)?, pathname));
+        }
+        if crate::syscall::proc::dirfd_is_cwd(dfd) {
+            let full = crate::syscall::proc::absolute(p, &pathname);
+            let ino = crate::fs::vfs::resolve_e(&p.root, &full)?;
+            return Ok((exec_bytes(&ino)?, full));
+        }
+        let of = p.fds.get(dfd as u32).ok_or(EBADF)?;
+        let base = of.inode.clone();
+        let ino = crate::fs::vfs::resolve_e(&base, &pathname)?;
+        Ok((exec_bytes(&ino)?, pathname))
+    }) {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    match exec_data(&data, &name, argv, &envp, 0) {
+        Ok(()) => 0,
+        Err(e) => -e,
+    }
+}
+
 fn exec_path(path: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], depth: usize) -> Result<(), isize> {
     let data = read_executable(path)?;
+    exec_data(&data, path, argv, envp, depth)
+}
+
+/// The shared body of execve/execveat once the executable bytes are in hand:
+/// expand a `#!` script, else load the ELF and switch to it. `name` becomes
+/// the new image's path.
+fn exec_data(data: &[u8], name: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], depth: usize) -> Result<(), isize> {
     if data.starts_with(b"#!") {
         if depth >= 4 {
             return Err(ELOOP);
@@ -469,7 +557,7 @@ fn exec_path(path: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], depth: usize) -> 
         if let Some(a) = arg.filter(|a| !a.is_empty()) {
             nargv.push(a.as_bytes().to_vec());
         }
-        nargv.push(path.as_bytes().to_vec());
+        nargv.push(name.as_bytes().to_vec());
         nargv.extend(argv.into_iter().skip(1));
         let interp = String::from(interp);
         return exec_path(&interp, nargv, envp, depth + 1);
@@ -480,20 +568,19 @@ fn exec_path(path: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], depth: usize) -> 
     let mut vm = crate::mm::vma::VmaSpace::new().map_err(|_| ENOMEM)?;
     let av: Vec<&[u8]> = argv.iter().map(|v| v.as_slice()).collect();
     let ev: Vec<&[u8]> = envp.iter().map(|v| v.as_slice()).collect();
-    let loaded = crate::exec::load(&mut vm, &data, &av, &ev, path.as_bytes()).map_err(|e| match e {
+    let loaded = crate::exec::load(&mut vm, &data, &av, &ev, name.as_bytes()).map_err(|e| match e {
         crate::exec::LoadError::OutOfMemory => ENOMEM,
         _ => ENOEXEC,
     })?;
-    drop(data);
     // Point of no return: switch to the new image.
     let t = current();
     vm.space().activate();
-    t.mem.exec_replace(vm, loaded.image_end, path);
+    t.mem.exec_replace(vm, loaded.image_end, name);
     crate::mm::vma::set_current_ptr(&mut t.mem.vm);
     for fd in t.files.fds.cloexec_fds() {
         t.files.fds.close(fd);
     }
-    t.exe = String::from(path);
+    t.exe = String::from(name);
     t.clear_child_tid = 0;
     t.fs_base = 0;
     asys::write_fs_base(0);
