@@ -68,6 +68,8 @@ pub struct Proc {
     pub mempolicy_mask: u64,
     /// Installed seccomp filter (SECCOMP_MODE_FILTER); empty = no filter.
     pub seccomp: Vec<crate::syscall::sys::seccomp::Filter>,
+    /// ptrace(TRACEME) has marked this process traceable.
+    pub traced: bool,
     /// `setpriority`/`getpriority` nice value (Linux's `mm->nice`).
     pub nice: i64,
 }
@@ -171,6 +173,7 @@ impl Proc {
             mempolicy_mode: 2,
             mempolicy_mask: 1,
             seccomp: Vec::new(),
+            traced: false,
             nice: 0,
         }
     }

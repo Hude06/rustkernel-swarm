@@ -1,8 +1,10 @@
 //! execveat(2), x86-64 syscall 322. Linux: https://man7.org/linux/man-pages/man2/execveat.2.html
-//! Stub: returns -ENOSYS. Its parity item is `execveat` (ref/sysfuzz/gen/execveat.c, if listed).
+//!
+//! execve resolved against a directory fd, with AT_EMPTY_PATH to exec the fd
+//! itself; see `crate::task::execveat`.
 
-use crate::syscall::{errno::ENOSYS, Args};
+use crate::syscall::Args;
 
-pub fn call(_args: &Args) -> isize {
-    -ENOSYS
+pub fn call(args: &Args) -> isize {
+    crate::task::execveat(args.a0 as i64, args.a1, args.a2, args.a3, args.a4 as u32)
 }
