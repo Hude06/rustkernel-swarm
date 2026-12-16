@@ -2,12 +2,10 @@
 //! wrappers (455/454/456/449). Linux:
 //! https://man7.org/linux/man-pages/man2/futex.2.html
 //!
-//! The kernel is single-tasked (main is `loop { hlt }` after init), so a
-//! matching FUTEX_WAIT has no other thread that could wake it and blocks for
-//! good, exactly as Linux would with no waker. The parity generators never
-//! present a matching word, so in practice every WAIT answers EAGAIN and every
-//! WAKE/REQUEUE answers 0. A waiter map is kept anyway so the bookkeeping is
-//! real rather than assumed.
+//! The kernel is cooperative and single-CPU: a matching FUTEX_WAIT queues the
+//! running task and blocks it until a FUTEX_WAKE (or REQUEUE) makes it
+//! runnable again; a non-matching word answers EAGAIN, as Linux does. Wakes
+//! and requeues move real waiters between per-address queues.
 //!
 //! Op codes and the FUTEX_OP packing are from linux/futex.h; cmd is the op
 //! with FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256) masked off.
@@ -18,6 +16,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::syscall::errno::{EAGAIN, EINVAL, EFAULT, ENOSYS};
 use crate::syscall::Args;
+use crate::task::State;
 use crate::uaccess;
 
 pub const FUTEX_WAIT: u32 = 0;
@@ -52,12 +51,13 @@ const FUTEX_OP_CMP_LE: u32 = 3;
 const FUTEX_OP_CMP_GT: u32 = 4;
 const FUTEX_OP_CMP_GE: u32 = 5;
 
-/// Waiters queued per futex word address. Single-tasked, so this stays empty
-/// in practice; kept real for fidelity. `static mut` is sound because the
-/// kernel is single-threaded and every access is inside a syscall.
+/// Waiters queued per futex word address: the waiting task's pid. `static mut`
+/// is sound because the kernel is single-CPU and every access is inside a
+/// syscall.
 static mut WAITERS: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
 /// A synthetic tid for PI bookkeeping (never printed by the generators).
 static PI_TID: AtomicU32 = AtomicU32::new(1);
+
 
 fn read_word(uaddr: usize) -> Result<u32, isize> {
     let mut w = [0u8; 4];
@@ -116,20 +116,48 @@ fn apply_op(op: u32, target: u32, arg: u32) -> u32 {
     }
 }
 
-/// Wake up to `n` waiters at `addr`, returning how many were removed.
-fn drain(addr: usize, n: usize) -> usize {
-    // SAFETY: single-threaded kernel; no other access races this.
+/// Wake up to `n` waiters at `addr` (used by CLONE_CHILD_CLEARTID exits too).
+pub fn wake_addr(uaddr: usize, n: usize) {
+    let pids = drain(uaddr, n);
+    for pid in &pids {
+        crate::task::futex_unblock(*pid);
+    }
+}
+
+/// Wake up to `n` waiters at `addr`, returning their pids (removed from the
+/// queue; the caller makes each runnable again).
+fn drain(addr: usize, n: usize) -> Vec<u32> {
+    // SAFETY: single-CPU kernel; no other access races this.
     unsafe {
-        let mut removed = 0;
+        let mut removed = Vec::new();
         if let Some(list) = WAITERS.get_mut(&addr) {
             let take = n.min(list.len());
-            list.drain(..take);
-            removed = take;
+            removed.extend(list.drain(..take));
             if list.is_empty() {
                 WAITERS.remove(&addr);
             }
         }
         removed
+    }
+}
+
+/// Move up to `n` waiters from `from`'s queue to `to`'s (FUTEX_REQUEUE).
+fn requeue(from: usize, to: usize, n: usize) {
+    // SAFETY: single-CPU kernel; no other access races this.
+    unsafe {
+        let moved = if let Some(list) = WAITERS.get_mut(&from) {
+            let take = n.min(list.len());
+            let v: Vec<u32> = list.drain(..take).collect();
+            if list.is_empty() {
+                WAITERS.remove(&from);
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        if !moved.is_empty() {
+            WAITERS.entry(to).or_default().extend(moved);
+        }
     }
 }
 
@@ -187,13 +215,46 @@ pub fn futex(args: &Args) -> isize {
                 word == val
             };
             if matches {
-                // SAFETY: single-threaded kernel.
-                unsafe { WAITERS.entry(uaddr).or_default().push(val) };
-                // Single-tasked: nothing can wake us, so block like Linux with
-                // no waker would.
-                loop {
-                    core::hint::spin_loop();
+                // Queue ourselves, then re-check the word: a FUTEX_WAKE that
+                // landed between the read and the queue would otherwise be a
+                // lost wakeup (the waker drained an empty list). Queue, re-check
+                // and mark Blocked with interrupts off so a waker cannot drain
+                // us in that window; if the word changed, dequeue and report
+                // EAGAIN so glibc retries.
+                let me = crate::task::current_tid();
+                let still;
+                // SAFETY: single-CPU kernel; cli guards the queue/check/Blocked.
+                unsafe {
+                    core::arch::asm!("cli", options(nomem, preserves_flags));
+                    WAITERS.entry(uaddr).or_default().push(me);
+                    let now = read_word(uaddr).unwrap_or(!val);
+                    still = if cmd == FUTEX_WAIT_BITSET {
+                        now == val && (now & val3) != 0
+                    } else {
+                        now == val
+                    };
+                    if still {
+                        crate::task::current().state = State::Blocked;
+                    }
+                    core::arch::asm!("sti", options(nomem, preserves_flags));
                 }
+                if !still {
+                    // SAFETY: single-CPU kernel.
+                    unsafe {
+                        if let Some(list) = WAITERS.get_mut(&uaddr) {
+                            list.retain(|&t| t != me);
+                            if list.is_empty() {
+                                WAITERS.remove(&uaddr);
+                            }
+                        }
+                    }
+                    return -EAGAIN;
+                }
+                // Yield until a FUTEX_WAKE makes us runnable again.
+                while crate::task::current().state == State::Blocked {
+                    crate::task::yield_now();
+                }
+                return 0;
             }
             -EAGAIN
         }
@@ -201,7 +262,11 @@ pub fn futex(args: &Args) -> isize {
             if read_word(uaddr).is_err() {
                 return -EFAULT;
             }
-            drain(uaddr, val as usize) as isize
+            let pids = drain(uaddr, val as usize);
+            for pid in &pids {
+                crate::task::futex_unblock(*pid);
+            }
+            pids.len() as isize
         }
         FUTEX_WAKE_BITSET => {
             // An empty bitset (val3 == 0) is rejected outright.
@@ -213,7 +278,7 @@ pub fn futex(args: &Args) -> isize {
             if read_word(uaddr).is_err() {
                 return -EFAULT;
             }
-            drain(uaddr, val as usize) as isize
+            drain(uaddr, val as usize).len() as isize
         }
         FUTEX_FD => -ENOSYS,
         FUTEX_REQUEUE => {
@@ -228,7 +293,9 @@ pub fn futex(args: &Args) -> isize {
             if uaddr2 == 0 || read_word(uaddr2).is_err() {
                 return -EFAULT;
             }
-            // No real waiters to requeue; the reference answers 0.
+            // Move up to nr_wake waiters from uaddr's queue to uaddr2's; they
+            // stay blocked until a FUTEX_WAKE at uaddr2.
+            requeue(uaddr, uaddr2, val as usize);
             0
         }
         FUTEX_CMP_REQUEUE => {
@@ -246,6 +313,7 @@ pub fn futex(args: &Args) -> isize {
             if word != val3 {
                 return -EAGAIN;
             }
+            requeue(uaddr, uaddr2, val as usize);
             0
         }
         FUTEX_WAKE_OP => {
@@ -263,7 +331,11 @@ pub fn futex(args: &Args) -> isize {
             let cmparg = val3 & 0xfff;
             let mut n = 0;
             if cmp_ok(cmp, word, cmparg) {
-                n = drain(uaddr2, val as usize);
+                let pids = drain(uaddr2, val as usize);
+                for pid in &pids {
+                    crate::task::futex_unblock(*pid);
+                }
+                n = pids.len();
                 let t2 = match read_word(uaddr2) {
                     Ok(w) => w,
                     Err(e) => return e,
