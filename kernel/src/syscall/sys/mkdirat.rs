@@ -11,7 +11,7 @@ pub fn call(args: &Args) -> isize {
         Err(e) => return -e,
     };
     let umask = crate::proc::with(|q| q.umask) as u32;
-    proc::with(|p| -> Result<isize, isize> {
+    let r = proc::with(|p| -> Result<isize, isize> {
         let full = at::abs_path(p, dirfd, &path)?;
         let (parent, name) = vfs::lookup_parent(&p.root, &full)?;
         // Any existing entry, including a dangling symlink, is EEXIST.
@@ -19,8 +19,11 @@ pub fn call(args: &Args) -> isize {
             return Err(EEXIST);
         }
         let d = vfs::inode(vfs::InodeKind::Dir, S_IFDIR | (mode & 0o1777 & !umask));
+        let nlen = name.len();
         parent.borrow_mut().children.insert(name, d);
+        vfs::ext2_dir_add(&parent, nlen);
         Ok(0)
     })
-    .unwrap_or_else(|e: isize| -e)
+    .unwrap_or_else(|e: isize| -e);
+    r
 }

@@ -30,15 +30,17 @@ const DRIVER_OK: u8 = 4;
 const F_NEXT: u16 = 1;
 const F_WRITE: u16 = 2;
 
-/// Common-config register offsets (virtio 1.x).
-const CC_STATUS: usize = 22;
-const CC_QSEL: usize = 24;
-const CC_QSIZE: usize = 28;
-const CC_QEN: usize = 32;
-const CC_QNOTIFY: usize = 34;
-const CC_QDESC: usize = 40;
-const CC_QAVAIL: usize = 48;
-const CC_QUSED: usize = 56;
+/// Common-config register offsets. QEMU 10 (and the virtio 1.2-style split
+/// layout) puts the ring addresses in lo/hi 32-bit pairs and makes queue
+/// size writable; device_status is a u8 at 20.
+const CC_STATUS: usize = 20;
+const CC_QSEL: usize = 22;
+const CC_QSIZE: usize = 24;
+const CC_QEN: usize = 28;
+const CC_QNOTIFY: usize = 30;
+const CC_QDESC: usize = 32;
+const CC_QAVAIL: usize = 40;
+const CC_QUSED: usize = 48;
 
 /// One virtio PCI capability, resolved to a BAR + offset.
 #[derive(Clone, Copy)]
@@ -158,7 +160,7 @@ unsafe fn map_direct_2m(paddr: usize) {
 }
 
 /// Walk the PCI capability list and collect the virtio caps we need.
-fn parse_caps(d: &PciDev, common: &mut Option<Cap>, notify: &mut Option<Cap>, device: &mut Option<Cap>) {
+fn parse_caps(d: &PciDev, common: &mut Option<Cap>, notify: &mut Option<Cap>, device: &mut Option<Cap>, device_len: &mut u32) {
     let mut p = d.cfg8(0x34) as u32;
     for _ in 0..48 {
         if p == 0 {
@@ -166,12 +168,15 @@ fn parse_caps(d: &PciDev, common: &mut Option<Cap>, notify: &mut Option<Cap>, de
         }
         let id = d.cfg8(p as u8);
         let next = d.cfg8(p as u8 + 1) as u32;
-        if id == 0x0b {
+        if id == 0x09 {
             let ty = d.cfg8(p as u8 + 3);
             let len = d.cfg8(p as u8 + 2) as u32;
             let bar = d.cfg8(p as u8 + 4);
             let off = d.cfg32(p as u8 + 8);
             let mul = if ty == CAP_NOTIFY && len >= 12 { d.cfg32(p as u8 + 16) } else { 1 };
+            if ty == CAP_DEVICE {
+                *device_len = d.cfg32(p as u8 + 12);
+            }
             let c = Cap { bar, off, mul };
             match ty {
                 CAP_COMMON => *common = Some(c),
@@ -189,20 +194,19 @@ pub fn init() -> Option<u64> {
     let d = crate::pci::find_virtio_blk()?;
     // A 64-bit BAR can live above the 4 GiB the boot page tables cover; map
     // one extra 2 MiB page of the direct map for it when needed.
-    if d.bar0 >= 0x1_0000_0000 {
+    if d.bar4 >= 0x1_0000_0000 {
         // SAFETY: boot-time, single CPU, frame allocator live.
-        unsafe { map_direct_2m(d.bar0 as usize & !0x1f_ffff) };
+        unsafe { map_direct_2m(d.bar4 as usize & !0x1f_ffff) };
     }
-    let base = mm::phys_to_virt(d.bar0 as usize);
+    let base = mm::phys_to_virt(d.bar4 as usize);
     let mut common = None;
     let mut notify = None;
     let mut device = None;
-    parse_caps(&d, &mut common, &mut notify, &mut device);
+    let mut device_len = 0u32;
+    parse_caps(&d, &mut common, &mut notify, &mut device, &mut device_len);
     let common = common?;
     let notify = notify?;
     let device = device?;
-    // BAR0 is the only BAR this device uses on q35; resolve every cap
-    // through BAR0 anyway (the harness attaches exactly one virtio disk).
     let c = base + common.off as usize;
     let dc = base + device.off as usize;
 
@@ -216,22 +220,28 @@ pub fn init() -> Option<u64> {
         return None;
     }
 
-    // Queue 0.
-    wr16(c, CC_QSEL, 0);
-    let qsize = rd16(c, CC_QSIZE);
-    let notify_off = rd16(c, CC_QNOTIFY) as u32 * notify.mul;
+    // Queue 0. QEMU's common cfg decodes 8- and 32-bit accesses; the ring
+    // addresses are lo/hi 32-bit pairs and the queue size is writable.
+    wr8(c, CC_QSEL, 0);
+    wr8(c, CC_QSEL + 1, 0);
+    // 256 descriptors: the descriptor table then fits one 4 KiB frame.
+    wr32(c, CC_QSIZE, 256);
+    let notify_off = (rd8(c, CC_QNOTIFY) as u32 | (rd8(c, CC_QNOTIFY + 1) as u32) << 8) * notify.mul;
 
-    // Ring memory: one 4 KiB frame each (desc table <= 16*256 = 4 KiB).
+    // Ring memory: one 4 KiB frame each.
     let fdesc = mm::frame::alloc_frame()?;
     let favail = mm::frame::alloc_frame()?;
     let fused = mm::frame::alloc_frame()?;
     let desc_p = fdesc.addr();
     let avail_p = favail.addr();
     let used_p = fused.addr();
-    wr64(c, CC_QDESC, desc_p as u64);
-    wr64(c, CC_QAVAIL, avail_p as u64);
-    wr64(c, CC_QUSED, used_p as u64);
-    wr16(c, CC_QEN, 1);
+    wr32(c, CC_QDESC, desc_p as u32);
+    wr32(c, CC_QDESC + 4, (desc_p >> 32) as u32);
+    wr32(c, CC_QAVAIL, avail_p as u32);
+    wr32(c, CC_QAVAIL + 4, (avail_p >> 32) as u32);
+    wr32(c, CC_QUSED, used_p as u32);
+    wr32(c, CC_QUSED + 4, (used_p >> 32) as u32);
+    wr8(c, CC_QEN, 1);
 
     // Scratch buffer: 4 contiguous frames (16 KiB).
     let fs = mm::frame::frames().alloc_contig(4)?;
@@ -252,7 +262,7 @@ pub fn init() -> Option<u64> {
             base,
             notify: base + notify.off as usize + notify_off as usize,
             sectors,
-            qsize,
+            qsize: 256,
             desc: mm::phys_to_virt(desc_p) as *mut u8,
             avail: mm::phys_to_virt(avail_p) as *mut u16,
             used: mm::phys_to_virt(used_p) as *mut u8,
@@ -296,9 +306,11 @@ pub fn write(off: u64, buf: &[u8]) {
     }
 }
 
-/// One synchronous virtio-blk request at 512-byte sector `sector`. On a read
-/// the scratch data is copied back into `buf`; on a write it is copied out.
-fn request(sector: u64, buf: &mut [u8], is_read: bool) {
+/// One synchronous virtio-blk request at byte offset `off` (the driver
+/// converts it to a 512-byte sector). On a read the scratch data is copied
+/// back into `buf`; on a write it is copied out.
+fn request(off: u64, buf: &mut [u8], is_read: bool) {
+    let sector = off / 512;
     // SAFETY: the whole request runs with interrupts off; `DEV` is set once
     // at boot and never moves.
     unsafe {
@@ -306,8 +318,12 @@ fn request(sector: u64, buf: &mut [u8], is_read: bool) {
         cli();
         let qs = d.qsize as usize;
         // Header (16 bytes) and status (1 byte) live at the scratch tail.
+        // Descriptors carry PHYSICAL addresses; the scratch buffer starts at
+        // d.scratch_p.
         let hdr = (d.scratch_v + d.scratch_len - 64) as *mut u8;
         let status = (d.scratch_v + d.scratch_len - 1) as *mut u8;
+        let hdr_p = d.scratch_p + d.scratch_len - 64;
+        let status_p = d.scratch_p + d.scratch_len - 1;
         ptr::write_volatile(hdr as *mut u32, 0); // type = 0 (in)
         ptr::write_volatile(hdr.add(4) as *mut u32, 0); // reserved
         ptr::write_volatile(hdr.add(8) as *mut u64, sector); // sector (u64)
@@ -315,15 +331,15 @@ fn request(sector: u64, buf: &mut [u8], is_read: bool) {
         ptr::copy_nonoverlapping(buf.as_ptr(), d.scratch_v as *mut u8, buf.len());
         let dflags = if is_read { F_NEXT | F_WRITE } else { F_NEXT };
         let desc = d.desc;
-        ptr::write(desc as *mut u64, hdr as u64);
+        ptr::write(desc as *mut u64, hdr_p as u64);
         ptr::write(desc.add(8) as *mut u32, 16);
         ptr::write(desc.add(12) as *mut u16, F_NEXT);
         ptr::write(desc.add(14) as *mut u16, 1);
-        ptr::write(desc.add(16) as *mut u64, d.scratch_v as u64);
+        ptr::write(desc.add(16) as *mut u64, d.scratch_p as u64);
         ptr::write(desc.add(24) as *mut u32, buf.len() as u32);
         ptr::write(desc.add(28) as *mut u16, dflags);
         ptr::write(desc.add(30) as *mut u16, 2);
-        ptr::write(desc.add(32) as *mut u64, status as u64);
+        ptr::write(desc.add(32) as *mut u64, status_p as u64);
         ptr::write(desc.add(40) as *mut u32, 1);
         ptr::write(desc.add(44) as *mut u16, F_WRITE);
         ptr::write(desc.add(46) as *mut u16, 0);
@@ -333,14 +349,20 @@ fn request(sector: u64, buf: &mut [u8], is_read: bool) {
         let slot = (idx as usize) % qs;
         ptr::write(avail.add(2 + slot), 0);
         ptr::write(avail.add(1), idx.wrapping_add(1));
-        // Kick queue 0.
-        ptr::write_volatile(d.notify as *mut u32, 0);
+        // Kick queue 0 (8-bit write: QEMU's notify region is byte-wide).
+        ptr::write_volatile(d.notify as *mut u8, 0);
         // Wait for the used ring to advance (idx lives at byte 2).
         let used = d.used;
-        while ptr::read(used.add(2) as *const u16) == d.last_idx.get() {
+        let mut spins = 0u64;
+        let _ = qs;
+        while ptr::read_volatile(used.add(2) as *const u16) == d.last_idx.get() {
             pause();
+            spins += 1;
+            if spins > 50_000_000 {
+                panic!("virtio-blk request timed out (offset {off})");
+            }
         }
-        d.last_idx.set(ptr::read(used.add(2) as *const u16));
+        d.last_idx.set(ptr::read_volatile(used.add(2) as *const u16));
         let st = ptr::read(status);
         if is_read {
             ptr::copy_nonoverlapping(d.scratch_v as *const u8, buf.as_mut_ptr(), buf.len());

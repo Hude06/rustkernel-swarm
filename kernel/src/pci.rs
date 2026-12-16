@@ -34,8 +34,10 @@ pub struct PciDev {
     pub func: u8,
     pub vid: u16,
     pub did: u16,
-    /// BAR0 physical address (virtio modern common cfg lives here).
+    /// BAR0 physical address (legacy/IO BARs; virtio caps live on BAR4).
     pub bar0: u64,
+    /// BAR4 physical address: the modern virtio MMIO region all caps use.
+    pub bar4: u64,
     /// BAR1 size hint (64-bit BARs consume two slots).
     pub bar0_64: bool,
 }
@@ -55,7 +57,7 @@ impl PciDev {
     /// Read a 16-bit config word.
     pub fn cfg16(&self, off: u8) -> u16 {
         let v = self.cfg32(off & !3);
-        if off & 1 == 0 {
+        if off & 2 == 0 {
             v as u16
         } else {
             (v >> 16) as u16
@@ -75,7 +77,7 @@ pub fn find_virtio_blk() -> Option<PciDev> {
     for bus in 0..=255u16 {
         for dev in 0..32u8 {
             for func in 0..8u8 {
-                let d = PciDev { bus: bus as u8, dev, func, vid: 0, did: 0, bar0: 0, bar0_64: false };
+                let d = PciDev { bus: bus as u8, dev, func, vid: 0, did: 0, bar0: 0, bar4: 0, bar0_64: false };
                 let vid = d.cfg16(0);
                 if vid == 0xffff {
                     continue;
@@ -88,21 +90,30 @@ pub fn find_virtio_blk() -> Option<PciDev> {
                 if did != 0x0001 && did != 0x1001 {
                     continue;
                 }
-                let class = d.cfg32(8);
-                if (class & 0xff_0000) != 0x010000 || ((class >> 8) & 0xff) != 0x02 {
-                    continue;
-                }
+                // QEMU labels virtio-blk with class 0x010000 (subclass 0),
+                // and Linux matches virtio devices by vendor/device, so the
+                // class is not checked here.
                 // BAR0: virtio modern puts the capability structure's BARs
                 // here; read the raw BAR and remember whether it is 64-bit.
                 let bar0 = d.cfg32(0x10);
-                let bar0_64 = bar0 & 0x4 != 0; // type 10b = 64-bit
+                let bar0_64 = bar0 & 0x6 == 0x2; // type 10b = 64-bit
                 let addr = if bar0_64 {
                     let hi = d.cfg32(0x14);
                     ((hi as u64) << 32) | ((bar0 & !0xf) as u64)
                 } else {
                     (bar0 & !0xf) as u64
                 };
-                return Some(PciDev { bar0: addr, bar0_64, ..d });
+                // BAR4 holds the modern virtio MMIO region every capability
+                // references; it is usually a 64-bit BAR.
+                let bar4 = d.cfg32(0x20);
+                let bar4_64 = bar4 & 0x6 == 0x2;
+                let addr4 = if bar4_64 {
+                    let hi = d.cfg32(0x24);
+                    ((hi as u64) << 32) | ((bar4 & !0xf) as u64)
+                } else {
+                    (bar4 & !0xf) as u64
+                };
+                return Some(PciDev { bar0: addr, bar4: addr4, bar0_64, ..d });
             }
         }
     }

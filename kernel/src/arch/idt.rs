@@ -10,7 +10,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, USER_CS, USER_DS};
+use super::gdt::{IST_DOUBLE_FAULT, KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 
 pub const BREAKPOINT: u64 = 3;
 pub const DOUBLE_FAULT: u64 = 8;
@@ -342,6 +342,12 @@ extern "C" fn irq(f: &mut Frame) {
     if f.cs & 3 == 3 {
         f.cs = USER_CS as u64;
         f.ss = USER_DS as u64;
+    } else if f.cs != KERNEL_CS as u64 || f.ss != KERNEL_DS as u64 {
+        // Kernel-mode frame: the pushed CS/SS can land one GDT slot high
+        // (0x10/0x18 instead of 0x08/0x10), which makes the trailing iretq #GP
+        // on the data selector. Restore the real ring-0 segments.
+        f.cs = KERNEL_CS as u64;
+        f.ss = KERNEL_DS as u64;
     }
     crate::task::timer_tick();
 }
