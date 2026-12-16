@@ -124,23 +124,6 @@ pub fn wake_addr(uaddr: usize, n: usize) {
     }
 }
 
-/// Debug: dump the whole WAITERS map (addr -> tids) to the serial console.
-pub fn dump_waiters() {
-    // SAFETY: single CPU.
-    unsafe {
-        for (addr, list) in WAITERS.iter() {
-            crate::serial::write_bytes(b"W ");
-            crate::task::hex64_pub(*addr as u64);
-            crate::serial::write_bytes(b":");
-            for tid in list.iter() {
-                crate::task::dec_pub(*tid);
-                crate::serial::write_byte(b',');
-            }
-            crate::serial::write_byte(b'\n');
-        }
-    }
-}
-
 /// Wake up to `n` waiters at `addr`, returning their pids (removed from the
 /// queue; the caller makes each runnable again).
 fn drain(addr: usize, n: usize) -> Vec<u32> {
@@ -252,7 +235,6 @@ pub fn futex(args: &Args) -> isize {
                     };
                     if still {
                         crate::task::current().state = State::Blocked;
-                        crate::task::current().futex_word = uaddr;
                     }
                     core::arch::asm!("sti", options(nomem, preserves_flags));
                 }
@@ -272,7 +254,6 @@ pub fn futex(args: &Args) -> isize {
                 while crate::task::current().state == State::Blocked {
                     crate::task::yield_now();
                 }
-                crate::task::current().futex_word = 0;
                 return 0;
             }
             -EAGAIN
