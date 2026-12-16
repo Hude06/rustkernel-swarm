@@ -205,10 +205,6 @@ pub fn find_mount(path: &str) -> Option<InodeRef> {
     unsafe { MOUNTS.iter().find(|m| m.mntpoint == path).map(|m| m.root.clone()) }
 }
 
-pub fn mount_count() -> usize {
-    unsafe { MOUNTS.len() }
-}
-
 /// st_ino allocator: Linux never reuses an inode number while it is alive.
 static NEXT_INO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 

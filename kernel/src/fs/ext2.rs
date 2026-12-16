@@ -140,11 +140,6 @@ impl Ext2 {
         for e in self.cache.iter_mut() {
             if e.valid && e.dirty {
                 virtio::write(e.num as u64 * bs as u64, &e.data);
-                let mut back = vec![0u8; bs];
-                virtio::read(e.num as u64 * bs as u64, &mut back);
-                if back != e.data {
-                    crate::println!("rustkernel: dbg: flush blk {} MISMATCH", e.num);
-                }
                 e.dirty = false;
                 n += 1;
             }
@@ -556,10 +551,7 @@ pub fn sync_all() {
     // SAFETY: single CPU.
     unsafe {
         if let Some(fs) = FS.as_mut() {
-            let n = serialise(fs);
-            crate::println!("rustkernel: dbg: sync_all wrote {n} blocks");
-        } else {
-            crate::println!("rustkernel: dbg: sync_all FS=None");
+            serialise(fs);
         }
     }
 }
