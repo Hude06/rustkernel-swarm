@@ -250,6 +250,29 @@ pub fn current_pid() -> u32 {
     crate::arch::smp::this().current
 }
 
+/// Set the CPU affinity mask of task `pid` (0 = the running task). False
+/// when the task does not exist.
+pub fn set_affinity(pid: u32, mask: u64) -> bool {
+    with_tasks(|ts| {
+        let i = if pid == 0 { index_of(current_pid()) } else { index_of(pid) };
+        match i {
+            Some(i) => {
+                ts[i].affinity = mask;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+/// The CPU affinity mask of task `pid` (0 = the running task).
+pub fn get_affinity(pid: u32) -> Option<u64> {
+    with_tasks(|ts| {
+        let i = if pid == 0 { index_of(current_pid()) } else { index_of(pid) };
+        i.map(|i| ts[i].affinity)
+    })
+}
+
 /// The running task.
 pub fn current() -> &'static mut Task {
     let i = index_of(current_pid()).expect("no current task");

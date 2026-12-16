@@ -3,7 +3,7 @@
 
 use super::{errno::ENOSYS, sys, Args};
 
-pub const COUNT: usize = 375;
+pub const COUNT: usize = 372;
 
 /// (number, name) for every x86-64 syscall.
 pub static NAMES: [(usize, &str); COUNT] = [
@@ -177,14 +177,11 @@ pub static NAMES: [(usize, &str); COUNT] = [
     (167, "swapon"),
     (168, "swapoff"),
     (169, "reboot"),
-    (170, "sethostname"),
-    (171, "setdomainname"),
+    (170, "sched_getcpu"),
     (172, "iopl"),
     (173, "ioperm"),
-    (174, "create_module"),
-    (175, "init_module"),
-    (176, "delete_module"),
-    (177, "get_kernel_syms"),
+    (176, "sethostname"),
+    (177, "setdomainname"),
     (178, "query_module"),
     (179, "quotactl"),
     (180, "nfsservctl"),
@@ -566,14 +563,11 @@ fn dispatch_inner(nr: usize, args: &Args) -> isize {
         167 => sys::swapon::call(args),
         168 => sys::swapoff::call(args),
         169 => sys::reboot::call(args),
-        170 => sys::sethostname::call(args),
-        171 => sys::setdomainname::call(args),
+        170 => sys::sched_getcpu::call(args),
         172 => sys::iopl::call(args),
         173 => sys::ioperm::call(args),
-        174 => sys::create_module::call(args),
-        175 => sys::init_module::call(args),
-        176 => sys::delete_module::call(args),
-        177 => sys::get_kernel_syms::call(args),
+        176 => sys::sethostname::call(args),
+        177 => sys::setdomainname::call(args),
         178 => sys::query_module::call(args),
         179 => sys::quotactl::call(args),
         180 => sys::nfsservctl::call(args),

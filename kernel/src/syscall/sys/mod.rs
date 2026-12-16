@@ -209,6 +209,7 @@ pub mod time;
 pub mod futex;
 pub mod sched_setaffinity;
 pub mod sched_getaffinity;
+pub mod sched_getcpu;
 pub mod set_thread_area;
 pub mod io_setup;
 pub mod io_destroy;
