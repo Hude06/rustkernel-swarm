@@ -16,7 +16,8 @@ pub fn call(args: &Args) -> isize {
     if size < 8 {
         return -EINVAL;
     }
-    let m = [1u8, 0, 0, 0, 0, 0, 0, 0];
+    let mask64 = crate::task::get_affinity(pid as u32).unwrap_or(1);
+    let m = mask64.to_le_bytes();
     if uaccess::copy_to_user(mask, m.as_ptr(), 8) != 0 {
         return -EFAULT;
     }

@@ -23,5 +23,9 @@ pub fn call(args: &Args) -> isize {
     if m.iter().all(|&b| b == 0) {
         return -EINVAL;
     }
+    let mask64 = u64::from_le_bytes(m);
+    if !crate::task::set_affinity(pid as u32, mask64) {
+        return -ESRCH;
+    }
     0
 }

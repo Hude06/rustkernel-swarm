@@ -80,6 +80,8 @@ pub struct Task {
     /// The registered `rseq` area for THIS task (Linux's rseq is per-task):
     /// address (0 = none), length and signature.
     pub rseq: (u64, u32, u32),
+    /// CPU affinity mask (bit per CPU; all ones = every CPU).
+    pub affinity: u64,
 }
 
 impl Task {
@@ -227,6 +229,25 @@ pub fn current_tid() -> u32 {
 pub fn task_exists(tid: u32, tgid: u32) -> bool {
     // SAFETY: single CPU.
     unsafe { tasks().iter().any(|t| t.tid == tid && t.pid == tgid) }
+}
+
+/// Set the CPU affinity mask of task `pid` (0 = the running task). False
+/// when the task does not exist.
+pub fn set_affinity(pid: u32, mask: u64) -> bool {
+    let i = if pid == 0 { index_of(current_pid()) } else { index_of(pid) };
+    match i {
+        Some(i) => {
+            tasks()[i].affinity = mask;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The CPU affinity mask of task `pid` (0 = the running task).
+pub fn get_affinity(pid: u32) -> Option<u64> {
+    let i = if pid == 0 { index_of(current_pid()) } else { index_of(pid) };
+    i.map(|i| tasks()[i].affinity)
 }
 
 /// The running task.
@@ -490,6 +511,7 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         sleep_ticks: 0,
         exit_signal: SIGCHLD as i32,
         rseq: (0, 0, 0),
+        affinity: u64::MAX,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
@@ -573,6 +595,7 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         // exit_signal glibc passed.
         exit_signal: if is_thread { 0 } else { exit_signal },
         rseq: (0, 0, 0),
+        affinity: u64::MAX,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
