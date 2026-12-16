@@ -82,6 +82,8 @@ pub struct Task {
     pub rseq: (u64, u32, u32),
     /// CPU affinity mask (bit per CPU; all ones = every CPU).
     pub affinity: u64,
+    /// The CPU index this task runs on (u32::MAX = not running anywhere).
+    pub cpu: u32,
 }
 
 impl Task {
@@ -113,10 +115,10 @@ fn index_of_tid(tid: u32) -> Option<usize> {
     tasks().iter().position(|t| t.tid == tid)
 }
 
-/// The running task's tid (what CURRENT stores). SAFETY: single CPU.
+/// The running task's tid (what the per-CPU slot stores). SAFETY: this CPU's
+/// slot, written by `install` on every switch.
 fn cur_tid() -> u32 {
-    // SAFETY: plain read on a single CPU.
-    unsafe { CURRENT }
+    crate::arch::smp::this().current
 }
 
 /// True when a task with this pid exists.
@@ -217,6 +219,10 @@ pub fn signal_group(pid: i64) -> Vec<u32> {
 /// The running task's pid (Linux's tgid; also its tid for a single-threaded
 /// process).
 pub fn current_pid() -> u32 {
+    let t = cur_tid();
+    if t == 0 {
+        return 0;
+    }
     current().pid
 }
 
@@ -255,7 +261,6 @@ pub fn current() -> &'static mut Task {
     let i = index_of_tid(cur_tid()).expect("no current task");
     &mut tasks()[i]
 }
-
 /// The running task's parent pid (0 for /init).
 pub fn current_ppid() -> u32 {
     current().ppid
@@ -342,10 +347,10 @@ fn new_kstack() -> Box<[u128; KSTACK_WORDS]> {
     unsafe { Box::from_raw(Box::into_raw(b) as *mut [u128; KSTACK_WORDS]) }
 }
 
-/// Make `next` the running task: everything but the stack swap.
-fn install(next: &mut Task) {
+/// Make `next` the running task on CPU `cpu`: everything but the stack swap.
+fn install(next: &mut Task, cpu: usize) {
     next.mem.vm.space().activate();
-    // SAFETY: the Rc interiors live as long as the task; single CPU.
+    // SAFETY: the Rc interiors live as long as the task.
     unsafe {
         let pm = Rc::as_ptr(&next.mem) as *mut crate::proc::Proc;
         crate::mm::vma::set_current_ptr(&raw mut (*pm).vm);
@@ -355,43 +360,74 @@ fn install(next: &mut Task) {
     asys::set_kernel_stack(next.kstack_top());
     next.fpu.restore();
     asys::write_fs_base(next.fs_base);
-    // SAFETY: single CPU.
-    unsafe { CURRENT = next.tid };
+    // SAFETY: this CPU's slot; the task now runs here.
+    let c = crate::arch::smp::this();
+    c.current = next.tid;
+    next.cpu = cpu as u32;
 }
 
 /// Switch from the running task (if any) to the task at index `ni`.
 fn switch_to(ni: usize) {
-    let save: *mut usize = match index_of_tid(cur_tid()) {
-        Some(ci) => {
-            if ci == ni {
+    let cpu = crate::arch::smp::this();
+    let ci = cpu.index as usize;
+    let save: *mut usize = match index_of_tid(cpu.current) {
+        Some(cur_i) => {
+            if cur_i == ni {
                 return;
             }
-            let c = &mut tasks()[ci];
+            let c = &mut tasks()[cur_i];
             c.fpu.save();
             c.fs_base = asys::read_fs_base();
+            c.cpu = u32::MAX;
             &mut c.rsp
         }
-        // SAFETY: only the address of the static is taken.
-        None => unsafe { &raw mut BOOT_RSP },
+        // No task on this CPU yet: park the RSP in this CPU's own slot.
+        None => &raw mut cpu.save_slot,
     };
     let next = &mut tasks()[ni];
-    install(next);
+    install(next, ci);
     let rsp = next.rsp;
     // SAFETY: `rsp` was saved by `switch` or built by `prepare_stack` on the
-    // next task's live kernel stack; `save` points into a live Task (or BOOT_RSP).
+    // next task's live kernel stack; `save` points into a live Task (or this
+    // CPU's slot).
     unsafe { asys::switch(save, rsp) };
 }
 
-/// The next runnable task after the running one, round robin. Sleeping tasks
-/// (sleep_ticks in the future) are skipped.
-fn pick_next() -> Option<usize> {
+/// The next runnable task for `cpu`, round robin after the one running on it.
+/// Sleeping tasks, tasks already running on another CPU, and tasks whose
+/// affinity mask excludes `cpu` are skipped. Call with interrupts off.
+fn pick_raw(cpu: usize) -> Option<usize> {
     let ts = tasks();
     let n = ts.len();
     let now = ticks();
-    let start = index_of_tid(cur_tid()).map_or(0, |i| i + 1);
+    let cur = crate::arch::smp::this().current;
+    let start = index_of_tid(cur).map_or(0, |i| i + 1);
     (0..n)
         .map(|k| (start + k) % n)
-        .find(|&i| ts[i].state == State::Runnable && ts[i].sleep_ticks <= now)
+        .find(|&i| {
+            let t = &ts[i];
+            t.state == State::Runnable
+                && t.sleep_ticks <= now
+                && t.cpu == u32::MAX
+                && (t.affinity & (1u64 << cpu)) != 0
+        })
+}
+
+/// The next runnable task for the current CPU (round robin). Sleeping tasks,
+/// tasks running elsewhere, and affinity-excluded tasks are skipped.
+fn pick_next() -> Option<usize> {
+    pick_raw(crate::arch::smp::this().index as usize)
+}
+
+/// Pick the next runnable task for `cpu` and switch to it. True if switched.
+pub fn pick_and_switch(cpu: usize) -> bool {
+    match pick_raw(cpu) {
+        Some(i) => {
+            switch_to(i);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Let another runnable task run; returns when this task is picked again.
@@ -405,7 +441,8 @@ pub fn yield_now() {
         // hit the "never resumed" unreachable. The target re-enables IF when
         // it is switched back to (right after its own switch_to returns).
         unsafe { core::arch::asm!("cli", options(nomem, preserves_flags)) };
-        let picked = pick_next();
+        let cpu = crate::arch::smp::this().index as usize;
+        let picked = pick_raw(cpu);
         if let Some(i) = picked {
             switch_to(i);
             unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
@@ -439,14 +476,14 @@ pub fn sleep(n: u64) {
 /// Ticks per scheduling slice.
 const SLICE_N: u64 = 3;
 
-/// The PIT timer tick: wake sleepers whose deadline passed and, every slice,
-/// switch to the next runnable task.
-pub fn timer_tick() {
-    // SAFETY: single CPU; the timer handler is the only writer.
-    unsafe {
-        TICKS += 1;
-        SLICE -= 1;
-    }
+/// The timer tick on CPU `cpu`: wake sleepers whose deadline passed and,
+/// every slice, switch to the next runnable task.
+pub fn timer_tick(cpu: usize) {
+    let c = crate::arch::smp::this();
+    c.ticks += 1;
+    c.slice -= 1;
+    // SAFETY: the timer handler is the only writer of TICKS.
+    unsafe { TICKS += 1; }
     tick_timers();
     let now = ticks();
     let ts = tasks();
@@ -455,19 +492,23 @@ pub fn timer_tick() {
             t.sleep_ticks = 0;
         }
     }
-    // SAFETY: single CPU; the timer handler is the only writer.
-    let slice = unsafe { SLICE };
-    if slice == 0 {
-        unsafe { SLICE = SLICE_N };
+    if c.slice == 0 {
+        c.slice = super::arch::timer::SLICE_N;
         // Only preempt a runnable task: switching away from a task that is
         // exiting (Zombie/Gone) would resume it later and hit the
         // "never resumed" unreachable.
-        if current().state == State::Runnable {
-            if let Some(i) = pick_next() {
-                switch_to(i);
+        if c.current != 0 {
+            if let Some(ci) = index_of_tid(c.current) {
+                if ts[ci].state == State::Runnable {
+                    if let Some(j) = pick_raw(cpu) {
+                        switch_to(j);
+                    }
+                }
             }
         }
     }
+    // Wake any idle CPU so a woken task is picked up at once.
+    crate::arch::smp::kick(crate::arch::smp::cpu_mask());
 }
 
 /// Make a blocked task runnable again (FUTEX_WAKE). Waiters are identified by
@@ -512,6 +553,7 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         exit_signal: SIGCHLD as i32,
         rseq: (0, 0, 0),
         affinity: u64::MAX,
+        cpu: u32::MAX,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);
@@ -596,6 +638,7 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         exit_signal: if is_thread { 0 } else { exit_signal },
         rseq: (0, 0, 0),
         affinity: u64::MAX,
+        cpu: u32::MAX,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
     tasks().push(t);

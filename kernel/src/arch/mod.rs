@@ -1,17 +1,18 @@
-//! x86-64 CPU setup: the GDT and TSS (`gdt`) and the IDT with exception handlers (`idt`).
+//! x86-64 CPU setup: the per-CPU GDT and TSS (`gdt`, `smp`), the IDT with
+//! exception handlers (`idt`) and the `syscall` entry (`syscall`).
 //!
-//! `init` runs once, early in `kmain`, before anything can fault. Unsafe code stays in here;
-//! the rest of the kernel uses the safe functions below.
+//! `init` loads the IDT once, on the boot CPU, before anything can fault;
+//! `smp::boot` brings up the other CPUs and loads every CPU's GDT/TSS.
 
 pub mod gdt;
 pub mod idt;
 pub mod msr;
+pub mod smp;
 pub mod syscall;
 pub mod timer;
 
-/// Load the GDT, TSS and IDT. Call once, on the boot CPU, before enabling interrupts.
+/// Load the IDT. Call once, on the boot CPU, before enabling interrupts.
 pub fn init() {
-    gdt::init();
     idt::init();
 }
 

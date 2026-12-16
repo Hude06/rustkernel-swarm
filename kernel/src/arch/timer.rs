@@ -44,7 +44,21 @@ pub fn init() {
     outb(PIT_CH0, (PIT_DIV >> 8) as u8);
 }
 
+/// Ticks per scheduling slice (100 Hz PIT: 30 ms).
+pub const SLICE_N: u64 = 3;
+
 /// End of interrupt for IRQ0.
 pub fn eoi() {
     outb(PIC1_CMD, 0x20);
+}
+/// Mask every master/slave IRQ (used to quarantine the timer during a test).
+pub fn mask_all() {
+    outb(PIC1_DATA, 0xff);
+    outb(PIC2_DATA, 0xff);
+}
+
+/// Unmask IRQ0 only (restore the boot policy).
+pub fn unmask_irq0() {
+    outb(PIC1_DATA, 0xfe);
+    outb(PIC2_DATA, 0xff);
 }

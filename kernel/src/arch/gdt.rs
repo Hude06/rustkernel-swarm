@@ -1,14 +1,19 @@
-//! Global descriptor table and task state segment.
+//! Per-CPU global descriptor table and task state segment.
 //!
-//! Layout (selectors): 0x08 kernel code, 0x10 kernel data, 0x18 user data, 0x20 user code,
-//! 0x28 TSS (two slots). User data sits right below user code so `sysret` can load both from
-//! one STAR value: with STAR[63:48] = 0x10 | 3, SS = 0x18 | 3 and CS = 0x20 | 3.
+//! Layout (selectors, identical on every CPU): 0x08 kernel code, 0x10 kernel
+//! data, 0x18 user data, 0x20 user code, 0x28 TSS. User data sits right below
+//! user code so `sysret` can load both from one STAR value: with
+//! STAR[63:48] = 0x10 | 3, SS = 0x18 | 3 and CS = 0x20 | 3.
 //!
-//! The TSS gives the CPU a ring-0 stack (`rsp0`) for every ring 3 to ring 0 transition, and
-//! a separate stack (IST 1) for double faults, so a kernel stack overflow still reports.
+//! Each CPU owns a `Cpu` slot (arch/smp.rs) holding its GDT, TSS, ring-0
+//! stack and double-fault stack; `load_for` builds and loads them. The TSS
+//! gives the CPU a ring-0 stack (`rsp0`) for every ring 3 → ring 0 transition,
+//! and a separate stack (IST 1) for double faults.
 
 use core::arch::asm;
 use core::mem::size_of;
+
+use super::smp::Cpu;
 
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
@@ -22,42 +27,33 @@ pub const TSS_SEL: u16 = 0x28;
 /// IST slot for the double-fault handler (1-based, as the IDT encodes it).
 pub const IST_DOUBLE_FAULT: u8 = 1;
 
-/// 64 KiB: syscalls run on the ring-0 stack too (see arch/syscall.rs), and
-/// path walks, BTreeMap updates and formatting nest deeper than 16 KiB allows.
-const STACK_SIZE: usize = 64 * 1024;
-
-#[repr(C, align(16))]
-struct Stack([u8; STACK_SIZE]);
-
-/// Ring-0 stack for entries from ring 3 (TSS.rsp0). Per-task kernel stacks replace it later.
-static mut RING0_STACK: Stack = Stack([0; STACK_SIZE]);
-/// Stack the CPU switches to for a double fault (TSS.ist[0]).
-static mut DOUBLE_FAULT_STACK: Stack = Stack([0; STACK_SIZE]);
-
-/// The 64-bit TSS (Intel SDM vol. 3, 8.7). Fields after the first are 4-byte aligned only.
+/// The 64-bit TSS (Intel SDM vol. 3, 8.7). Fields after the first are
+/// 4-byte aligned only. One per CPU, inside the CPU's `Cpu` slot.
 #[repr(C, packed(4))]
-struct Tss {
-    _reserved0: u32,
-    rsp: [u64; 3],
-    _reserved1: u64,
-    ist: [u64; 7],
-    _reserved2: u64,
-    _reserved3: u16,
-    iomap_base: u16,
+pub struct Tss {
+    pub _reserved0: u32,
+    pub rsp: [u64; 3],
+    pub _reserved1: u64,
+    pub ist: [u64; 7],
+    pub _reserved2: u64,
+    pub _reserved3: u16,
+    pub iomap_base: u16,
 }
 
 const _: () = assert!(size_of::<Tss>() == 104);
 
-static mut TSS: Tss = Tss {
-    _reserved0: 0,
-    rsp: [0; 3],
-    _reserved1: 0,
-    ist: [0; 7],
-    _reserved2: 0,
-    _reserved3: 0,
-    // No I/O permission bitmap: the base points past the end of the segment.
-    iomap_base: size_of::<Tss>() as u16,
-};
+impl Tss {
+    /// The power-on value: no stacks, no I/O bitmap (base past the end).
+    pub const EMPTY: Tss = Tss {
+        _reserved0: 0,
+        rsp: [0; 3],
+        _reserved1: 0,
+        ist: [0; 7],
+        _reserved2: 0,
+        _reserved3: 0,
+        iomap_base: size_of::<Tss>() as u16,
+    };
+}
 
 /// Code and data descriptors: present, S=1. Code segments are 64-bit (L set,
 /// D/B clear); data segments set D/B. G is set for both.
@@ -69,31 +65,16 @@ const fn segment(dpl: u64, code: bool) -> u64 {
     0xffff | (1 << 47) | (dpl << 45) | (1 << 44) | (ty << 40) | (0xf << 48) | (flags << 52)
 }
 
-static mut GDT: [u64; 7] = [
+/// The GDT template every CPU loads (the TSS slots are filled per CPU).
+const GDT_TEMPLATE: [u64; 7] = [
     0,
     segment(0, true),  // 0x08 kernel code (64-bit)
     segment(0, false), // 0x10 kernel data
     segment(3, false), // 0x18 user data
     segment(3, true),  // 0x20 user code (64-bit: L set)
-    0,                 // 0x28 TSS, low half (filled in by init)
-    0,                 //      TSS, high half
+    0,                  // 0x28 TSS, low half (filled in by load_for)
+    0,                  //      TSS, high half
 ];
-
-#[repr(C, packed)]
-struct DescriptorPointer {
-    limit: u16,
-    base: u64,
-}
-
-fn stack_top(s: *const Stack) -> u64 {
-    s as u64 + STACK_SIZE as u64
-}
-
-/// Top of the ring-0 stack (TSS.rsp0): where `syscall_entry` switches to,
-/// since `syscall`, unlike an interrupt from ring 3, does not load RSP.
-pub fn ring0_stack_top() -> u64 {
-    stack_top(&raw const RING0_STACK)
-}
 
 /// The two GDT slots of a 64-bit available-TSS descriptor.
 fn tss_descriptor(base: u64, limit: u64) -> [u64; 2] {
@@ -105,21 +86,28 @@ fn tss_descriptor(base: u64, limit: u64) -> [u64; 2] {
     [low, base >> 32]
 }
 
-pub(super) fn init() {
-    // SAFETY: runs once on the boot CPU before interrupts are enabled, so nothing else
-    // touches TSS or GDT; the CPU reads them through the pointers loaded below, which stay
-    // valid because they are statics.
+#[repr(C, packed)]
+struct DescriptorPointer {
+    limit: u16,
+    base: u64,
+}
+
+/// Build and load this CPU's GDT/TSS: rsp0 = the CPU's ring-0 stack, IST 1 =
+/// its double-fault stack. Call once per CPU, before that CPU takes
+/// interrupts or enters ring 3.
+pub fn load_for(cpu: &mut Cpu) {
+    // SAFETY: runs with this CPU's interrupts off, before any task; the
+    // tables live in the CPU's own Cpu slot, which stays valid.
     unsafe {
-        let tss = &raw mut TSS;
-        (*tss).rsp[0] = stack_top(&raw const RING0_STACK);
-        (*tss).ist[IST_DOUBLE_FAULT as usize - 1] = stack_top(&raw const DOUBLE_FAULT_STACK);
-
-        let gdt = &raw mut GDT;
-        let [lo, hi] = tss_descriptor(tss as u64, size_of::<Tss>() as u64 - 1);
-        (*gdt)[TSS_SEL as usize / 8] = lo;
-        (*gdt)[TSS_SEL as usize / 8 + 1] = hi;
-
-        let ptr = DescriptorPointer { limit: (size_of::<[u64; 7]>() - 1) as u16, base: gdt as u64 };
+        cpu.tss = Tss::EMPTY;
+        cpu.tss.rsp[0] = cpu.ring0.as_ptr() as u64 + cpu.ring0.len() as u64;
+        cpu.tss.ist[IST_DOUBLE_FAULT as usize - 1] =
+            cpu.dfstack.as_ptr() as u64 + cpu.dfstack.len() as u64;
+        cpu.gdt = GDT_TEMPLATE;
+        let [lo, hi] = tss_descriptor(&raw const cpu.tss as u64, size_of::<Tss>() as u64 - 1);
+        cpu.gdt[TSS_SEL as usize / 8] = lo;
+        cpu.gdt[TSS_SEL as usize / 8 + 1] = hi;
+        let ptr = DescriptorPointer { limit: (size_of::<[u64; 7]>() - 1) as u16, base: cpu.gdt.as_ptr() as u64 };
         asm!("lgdt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
         // Reload CS with a far return to the next instruction, then the data segments.
         asm!(
@@ -143,6 +131,14 @@ pub(super) fn init() {
     }
 }
 
+/// Top of this CPU's ring-0 stack (TSS.rsp0): where `syscall_entry`
+/// switches to, since `syscall`, unlike an interrupt from ring 3, does not
+/// load RSP.
+pub fn ring0_stack_top() -> u64 {
+    let cpu = super::smp::this();
+    cpu.ring0.as_ptr() as u64 + cpu.ring0.len() as u64
+}
+
 /// The task register (selector of the loaded TSS).
 pub fn task_register() -> u16 {
     let tr: u16;
@@ -159,14 +155,13 @@ pub fn code_segment() -> u16 {
     cs
 }
 
-
-/// Set TSS.rsp0, the stack the CPU switches to on an interrupt or exception
-/// from ring 3 (the running task's kernel stack top).
+/// Set this CPU's TSS.rsp0, the stack the CPU switches to on an interrupt or
+/// exception from ring 3 (the running task's kernel stack top).
 pub fn set_rsp0(top: u64) {
-    // SAFETY: single CPU, interrupts off in the kernel; the CPU reads rsp0 only
-    // on a ring 3 -> ring 0 transition, which cannot happen during this store.
+    // SAFETY: the CPU reads rsp0 only on a ring 3 -> ring 0 transition, which
+    // cannot happen during this store (this CPU's IF is off in the kernel).
     unsafe {
-        let tss = &raw mut TSS;
-        core::ptr::write_unaligned(&raw mut (*tss).rsp[0], top);
+        let cpu = super::smp::this();
+        core::ptr::write_unaligned(&raw mut cpu.tss.rsp[0], top);
     }
 }

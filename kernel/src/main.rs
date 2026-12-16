@@ -36,16 +36,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     serial::init();
     println!("{BANNER}");
     arch::init();
-    arch::syscall::init();
+    arch::syscall::per_cpu_init();
     arch::timer::init();
-    let t = arch::self_test();
-    println!(
-        "rustkernel: arch: GDT, TSS (tr {:#x}) and IDT loaded, cs {:#x}, int3 round trip {}: {}",
-        t.tr,
-        t.cs,
-        t.breakpoints,
-        if t.ok() { "ok" } else { "FAILED" }
-    );
     // The initramfs root, kept for running /init after the self-tests.
     let mut init_root: Option<fs::Root> = None;
     match unsafe { boot::parse(start_info) } {
@@ -63,6 +55,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             if let Some(sectors) = virtio::init() {
                 println!("rustkernel: virtio-blk disk, {} sectors", sectors);
             }
+            // Bring up the APs once the PIT runs and the heap exists (the
+            // TSC calibration counts PIT ticks; MADT parsing allocates).
+            arch::smp::prepare(start_info);
+            let t = arch::self_test();
+            println!(
+                "rustkernel: arch: GDT, TSS (tr {:#x}) and IDT loaded, cs {:#x}, int3 round trip {}: {}",
+                t.tr,
+                t.cs,
+                t.breakpoints,
+                if t.ok() { "ok" } else { "FAILED" }
+            );
             let passed = mm::selftest();
             println!(
                 "rustkernel: mm self-test {passed}/3 {}",
