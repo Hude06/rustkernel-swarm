@@ -1935,6 +1935,211 @@ def virtio_blk_ext2():
              f"--- ref disk\n{ref_tree}\n--- cand disk\n{cand_tree}")]
 
 
+def python_script(seed):
+    """A Python source for milestone python, generated from the seed: ints,
+    floats, dicts, classes, exceptions, json, re, os.listdir, a subprocess of
+    busybox and threading. Only deterministic values are printed (everything
+    that could vary — dict order, thread order, hash order — is sorted)."""
+    import random
+    r = random.Random(seed)
+    n_int = r.randint(8, 20)
+    n_float = r.randint(6, 14)
+    n_dict = r.randint(4, 9)
+    n_files = r.randint(3, 6)
+    n_seq = r.randint(5, 25)
+    n_threads = r.randint(3, 6)
+    words = ["alpha", "beta", "gamma", "delta", "rustkernel", "python", "kernel", "x"]
+    names = r.sample(words, min(len(words), r.randint(4, 6)))
+    pat = r.choice([r"[a-z]+", r"\w+\d*", r"(alpha|beta|gamma)", r"[aeiou]{2,}"])
+    text = " ".join(r.choice(words) + (str(r.randrange(100)) if r.randrange(2) else "") for _ in range(r.randint(6, 12)))
+    cls_a = r.choice(["Circle", "Square", "Rect"])
+    cls_b = r.choice(["Square", "Rect", "Circle"])
+    return f'''import json, os, random, re, subprocess, threading
+
+SEED = {seed}
+R = random.Random(SEED)
+
+# --- ints
+ns = [R.randint(-1000000, 1000000) for _ in range({n_int})]
+print("ints", sum(ns), min(ns), max(ns))
+print("squares", sorted(x * x for x in ns)[:8])
+print("mod", [x % {r.randint(2, 97)} for x in ns])
+
+# --- floats
+fs = [R.uniform(-100, 100) for _ in range({n_float})]
+print("floats", " ".join("{{:.6f}}".format(x) for x in sorted(fs)))
+print("fsum", repr(round(sum(fs), 6)))
+print("fdiv", repr(fs[0] / fs[1] if abs(fs[1]) > 1e-9 else 0.0))
+
+# --- dicts + json
+d = {{}}
+for k in {names!r}:
+    d[k] = {{"n": R.randint(0, 10 ** 6), "l": [R.randrange(100) for _ in range(3)]}}
+print("json", json.dumps(d, sort_keys=True))
+print("dictsorted", sorted(d.items(), key=lambda kv: kv[0]))
+
+# --- classes
+class Shape:
+    kind = "shape"
+    def area(self):
+        return 0.0
+    def name(self):
+        return self.kind
+
+class Circle(Shape):
+    kind = "circle"
+    def __init__(self, w, h):
+        self.rad = w
+    def area(self):
+        return 3.141592653589793 * self.rad * self.rad
+
+class Square(Shape):
+    kind = "square"
+    def __init__(self, w, h):
+        self.side = w
+    def area(self):
+        return float(self.side * self.side)
+
+class Rect(Shape):
+    kind = "rect"
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+    def area(self):
+        return float(self.w * self.h)
+
+shapes = [{cls_a}({r.randint(1, 50)}, {r.randint(1, 50)}), {cls_b}({r.randint(1, 50)}, {r.randint(1, 50)})]
+print("classes", [(s.name(), round(s.area(), 6)) for s in shapes])
+print("subclass", issubclass({cls_a}, Shape), isinstance(shapes[0], Shape))
+
+# --- exceptions
+class AppError(Exception):
+    pass
+
+try:
+    try:
+        raise AppError("inner {r.randrange(100)}")
+    except AppError as e:
+        raise ValueError(str(e)) from e
+except ValueError as e:
+    print("exc", type(e).__name__, str(e))
+finally:
+    print("fin", "ran")
+try:
+    int("notanint{r.randrange(10)}")
+except ValueError as e:
+    print("exc2", type(e).__name__)
+
+# --- re
+matches = re.findall({pat!r}, {text!r})
+print("re", matches)
+print("resub", re.sub({pat!r}, "X", {text!r}))
+
+# --- os
+os.makedirs("/scratch/pywork", exist_ok=True)
+for i in range({n_files}):
+    p = f"/scratch/pywork/f{{i}}.dat"
+    with open(p, "wb") as f:
+        f.write(bytes([R.randrange(256) for _ in range(R.randint(1, 200))]))
+    os.chmod(p, 0o644)
+print("listdir", sorted(os.listdir("/scratch/pywork")))
+st = os.stat("/scratch/pywork/f0.dat")
+print("stat", st.st_size > 0, st.st_mode & 0o777 == 0o644)
+
+# --- subprocess of busybox
+r1 = subprocess.run(["/bin/busybox", "seq", "1", "{n_seq}"], capture_output=True, text=True)
+print("sub-seq", r1.stdout, r1.returncode)
+r2 = subprocess.run(["/bin/sh", "-c", f"echo {{' '.join({names!r})}} | tr a-z A-Z"],
+                    capture_output=True, text=True)
+print("sub-sh", r2.stdout.strip(), r2.returncode)
+
+# --- threading
+lock = threading.Lock()
+results = []
+
+def worker(i):
+    wr = random.Random(SEED * 1000 + i)
+    acc = sum(wr.randrange(1000) for _ in range(200))
+    with lock:
+        results.append((i, acc))
+
+ths = [threading.Thread(target=worker, args=(i,)) for i in range({n_threads})]
+for t in ths:
+    t.start()
+for t in ths:
+    t.join()
+print("threads", sorted(results))
+print("PYOK", SEED)
+'''
+
+
+def python_tree():
+    """[(path, mode, data, dev)] for every file under $RK_REF/python, packed
+    as /py in the guest initramfs (symlinks keep their target as data)."""
+    root = REF / "python"
+    entries = [("py", S_IFDIR | 0o755, None, None)]
+    for p in sorted(root.rglob("*")):
+        rel = f"py/{p.relative_to(root)}"
+        st = p.lstat()
+        import stat as _stat
+        if _stat.S_ISLNK(st.st_mode):
+            entries.append((rel, S_IFLNK | 0o777, os.readlink(p).encode(), None))
+        elif _stat.S_ISDIR(st.st_mode):
+            entries.append((rel, S_IFDIR | 0o755, None, None))
+        else:
+            entries.append((rel, S_IFREG | (st.st_mode & 0o777), p.read_bytes(), None))
+    return entries
+
+
+@milestone
+def python():
+    """A pinned static-ish Python userland (from the image's /opt/ref/python,
+    plus its glibc runtime pieces) runs a seeded generated script — ints,
+    floats, dicts, classes, exceptions, json, re, os.listdir, a busybox
+    subprocess and threading — and must print what Linux prints, byte for
+    byte. Needs execve of a dynamic ELF (PT_INTERP), fork, threads/futex and
+    everything the script's syscalls touch."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    script = python_script(seed)
+    wrapper = ("#!/bin/sh\n"
+               "export PYTHONHASHSEED=0\n"
+               "export PYTHONDONTWRITEBYTECODE=1\n"
+               "exec /py/bin/python3.11 /gen.py\n")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/busybox", S_IFREG | 0o755, (REF / "busybox").read_bytes(), None),
+             ("bin/sh", S_IFLNK | 0o777, b"busybox", None),
+             *[(f"bin/{a}", S_IFLNK | 0o777, b"busybox", None)
+               for a in ["tr", "echo", "cat", "seq", "head", "wc"]],
+             ("bin/prog", S_IFREG | 0o755, wrapper.encode(), None),
+             ("gen.py", S_IFREG | 0o644, script.encode(), None),
+             ("lib64", S_IFDIR | 0o755, None, None),
+             ("lib64/ld-linux-x86-64.so.2", S_IFREG | 0o755,
+              (REF / "pylibs" / "ld-linux-x86-64.so.2").read_bytes(), None),
+             ("lib", S_IFDIR | 0o755, None, None),
+             ("lib/x86_64-linux-gnu", S_IFDIR | 0o755, None, None)]
+    for lib in ["libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "libutil.so.1"]:
+        extra.append((f"lib/x86_64-linux-gnu/{lib}", S_IFREG | 0o755,
+                      (REF / "pylibs" / lib).read_bytes(), None))
+    extra += python_tree()
+    init = build_program("exec_prog.c")
+    ir = initramfs(init, extra)
+    ref = qemu("ref", ir, 600)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", ir, 600, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(ran(rb, "PYOK"), "Linux ran the script (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "python output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
 def gcc_program(seed):
     """A C source for milestone gcc, generated from the seed: integer LCG
     accumulation, a float series, snprintf and string work. Only deterministic
