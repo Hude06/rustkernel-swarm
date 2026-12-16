@@ -58,12 +58,6 @@ static mut WAITERS: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
 /// A synthetic tid for PI bookkeeping (never printed by the generators).
 static PI_TID: AtomicU32 = AtomicU32::new(1);
 
-/// DEBUG: print a u64 as 16 hex digits.
-fn hx(v: u64) {
-    for shift in (0..64).step_by(4).rev() {
-        crate::serial::write_byte(b"0123456789abcdef"[((v >> shift) & 0xf) as usize]);
-    }
-}
 
 fn read_word(uaddr: usize) -> Result<u32, isize> {
     let mut w = [0u8; 4];
@@ -256,21 +250,10 @@ pub fn futex(args: &Args) -> isize {
                     }
                     return -EAGAIN;
                 }
-                // DEBUG
-                crate::serial::write_bytes(b"FWAIT tid=");
-                hx(crate::task::current_tid() as u64);
-                crate::serial::write_bytes(b" uaddr=");
-                hx(uaddr as u64);
-                crate::serial::write_bytes(b" val=");
-                hx(val as u64);
-                crate::serial::write_byte(b'\n');
                 // Yield until a FUTEX_WAKE makes us runnable again.
                 while crate::task::current().state == State::Blocked {
                     crate::task::yield_now();
                 }
-                crate::serial::write_bytes(b"FWAKE-DONE tid=");
-                hx(crate::task::current_tid() as u64);
-                crate::serial::write_byte(b'\n');
                 return 0;
             }
             -EAGAIN
@@ -280,16 +263,6 @@ pub fn futex(args: &Args) -> isize {
                 return -EFAULT;
             }
             let pids = drain(uaddr, val as usize);
-            crate::serial::write_bytes(b"FWAKE uaddr=");
-            hx(uaddr as u64);
-            crate::serial::write_bytes(b" val=");
-            hx(val as u64);
-            crate::serial::write_bytes(b" drained=");
-            for pid in &pids {
-                hx(*pid as u64);
-                crate::serial::write_byte(b',');
-            }
-            crate::serial::write_byte(b'\n');
             for pid in &pids {
                 crate::task::futex_unblock(*pid);
             }

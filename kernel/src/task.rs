@@ -650,6 +650,8 @@ pub fn exit_current(status: i32) -> ! {
 /// the other threads go Gone. The machine stops when /init's group goes.
 pub fn exit_group(status: i32) -> ! {
     let tgid = current().pid;
+    let parent_pid = current().ppid;
+    let exit_signal = current().exit_signal;
     if tgid == 1 {
         // Linux panics when init exits; the checks have stopped reading by now.
         crate::halt();
@@ -670,6 +672,9 @@ pub fn exit_group(status: i32) -> ! {
         crate::syscall::sys::futex::wake_addr(ct as usize, 1);
     }
     // Reparent the group's children to init, as exit_current does for one task.
+    // SAFETY: the Gone/Zombie transition, the SIGCHLD send and the switch away
+    // must not be preempted by the timer; the task we switch to re-enables IF.
+    unsafe { core::arch::asm!("cli", options(nomem, preserves_flags)) };
     for t in tasks().iter_mut() {
         if t.ppid == tgid {
             t.ppid = 1;
@@ -694,6 +699,10 @@ pub fn exit_group(status: i32) -> ! {
         // The leader task is already gone/reaped: make the caller the reapable
         // zombie so the parent still observes the group's exit.
         current().state = State::Zombie(status);
+    }
+    if exit_signal != 0 {
+        // SIGCHLD to the parent (Linux's wake_up_parent after change_pid).
+        add_pending(parent_pid, exit_signal as usize, crate::signal::deliver::CLD_EXITED, Some((tgid, status)));
     }
     // Close the shared fd table if this group uniquely owned it (a thread with
     // shared descriptors leaves them open, as Linux does).
