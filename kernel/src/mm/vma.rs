@@ -322,9 +322,8 @@ impl VmaSpace {
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// The address space faults are resolved against, once set by the process
-/// layer. Single-threaded for now; a lock belongs here with scheduling.
-static mut CURRENT: Option<*mut VmaSpace> = None;
+/// The address space faults are resolved against lives in this CPU's slot
+/// (arch/smp.rs `Cpu::vma`), set by the scheduler on every switch.
 /// Set while the boot-time self-test runs, so the fault path can report.
 static IN_SELFTEST: AtomicBool = AtomicBool::new(false);
 
@@ -340,8 +339,8 @@ pub fn flush_tlb() {
 
 /// Install the space faults are resolved against (the running task's).
 pub fn set_current_ptr(space: *mut VmaSpace) {
-    // SAFETY: single CPU; the scheduler calls this on every switch.
-    unsafe { CURRENT = if space.is_null() { None } else { Some(space) } };
+    // SAFETY: the scheduler calls this on every switch, for this CPU.
+    crate::arch::smp::this().vma = if space.is_null() { None } else { Some(space) };
 }
 
 /// Make `[va, va + len)` present for a kernel access on behalf of user mode,
@@ -363,8 +362,8 @@ pub fn fault_in_user(va: usize, len: usize, write: bool) -> bool {
                 return false;
             }
         } else if write {
-            // SAFETY: single CPU; CURRENT is the running task's space.
-            let space = unsafe { CURRENT.map(|s| &*s) };
+            // SAFETY: this CPU's vma slot is the running task's space.
+            let space = crate::arch::smp::this().vma.map(|s| unsafe { &*s });
             if let Some(s) = space {
                 match s.find(p) {
                     Some(v) if v.prot & PROT_WRITE != 0 => {}
@@ -379,8 +378,8 @@ pub fn fault_in_user(va: usize, len: usize, write: bool) -> bool {
 
 /// Install `space` as the one faults are resolved against.
 pub fn set_current(space: &'static VmaSpace) {
-    // SAFETY: single-threaded; no fault can run concurrently.
-    unsafe { CURRENT = Some(space as *const VmaSpace as *mut VmaSpace) };
+    // SAFETY: no fault can run concurrently on this CPU.
+    crate::arch::smp::this().vma = Some(space as *const VmaSpace as *mut VmaSpace);
 }
 
 /// x86-64 page-fault error-code bits.
@@ -396,8 +395,8 @@ const EC_USER: u64 = 1 << 2;
 /// fault on an anonymous VMA fills a zeroed frame; a write fault needs WRITE
 /// permission; a user-mode fault needs the USER bit.
 pub fn handle_page_fault(addr: usize, error_code: u64) -> bool {
-    // SAFETY: single-threaded; CURRENT is only set before faults are taken.
-    let space = unsafe { CURRENT.map(|p| &mut *p) };
+    // SAFETY: this CPU's vma slot is only set before faults are taken.
+    let space = crate::arch::smp::this().vma.map(|p| unsafe { &mut *p });
     let Some(space) = space else { return false };
     let page = addr & !(FRAME_SIZE - 1);
     let Some(vma) = space.find(page).copied() else { return false };

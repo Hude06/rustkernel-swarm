@@ -144,6 +144,37 @@ pub struct StartInfo {
 
 pub const START_INFO_MAGIC: u32 = 0x336e_c578;
 
+/// ACPI Root System Description Pointer (the `rsdp_paddr` of start_info).
+#[repr(C, packed)]
+pub struct Rsdp {
+    pub signature: [u8; 8],
+    pub checksum: u8,
+    pub oem_id: [u8; 6],
+    pub revision: u8,
+    pub rsdt_addr: u32,
+}
+
+/// ACPI Root System Description Table: 32-bit entry pointers follow the header.
+#[repr(C, packed)]
+pub struct Rsdt {
+    pub signature: [u8; 4],
+    pub length: u32,
+    pub revision: u8,
+    pub checksum: u8,
+    pub oem_id: [u8; 6],
+    pub oem_table_id: [u8; 8],
+    pub oem_revision: u32,
+    pub creator_id: u32,
+    pub creator_revision: u32,
+}
+
+/// Any ACPI table header (the MADT is one; `signature` picks it out).
+#[repr(C, packed)]
+pub struct AcpiSdt {
+    pub signature: [u8; 4],
+    pub length: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ModListEntry {

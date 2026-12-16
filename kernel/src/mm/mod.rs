@@ -95,16 +95,43 @@ pub fn selftest() -> usize {
                     && !PageFlags::READ_WRITE.contains(PageFlags::NO_EXECUTE);
                 let fresh_pml4 = user.pml4() != AddressSpace::kernel().pml4();
                 user.activate();
-                // The kernel's own text/data is reachable through the user space
-                // (it inherited the kernel's identity mappings).
-                let kernel_text = unsafe { core::ptr::read_volatile(crate::BANNER.as_ptr()) };
+                crate::serial::write_byte(b'A');
+                let bap = crate::BANNER.as_ptr() as u64;
+                crate::serial::write_bytes(b"BAP=");
+                for shift in (0..64).step_by(4).rev() {
+                    crate::serial::write_byte(b"0123456789abcdef"[(((bap >> shift) & 0xf) as usize)]);
+                }
+                crate::serial::write_byte(b'\n');
+                let dmv = crate::mm::phys_to_virt(bap as usize);
+                let v_dm = unsafe { core::ptr::read_volatile(dmv as *const u8) };
+                crate::serial::write_bytes(b"DM=");
+                crate::serial::write_byte(b'0' + v_dm);
+                crate::serial::write_byte(b'\n');
+                // Walk the identity chain via the working direct map.
+                let pml4a = user.pml4().addr();
+                let p0 = unsafe { core::ptr::read_volatile(crate::mm::phys_to_virt(pml4a) as *const u64) };
+                let d0 = unsafe { core::ptr::read_volatile(crate::mm::phys_to_virt((p0 & 0xffff_f000) as usize) as *const u64) };
+                let pdd = unsafe { core::ptr::read_volatile(crate::mm::phys_to_virt((d0 & 0xffff_f000) as usize) as *const u64) };
+                crate::serial::write_bytes(b"IDW=");
+                for v in [p0, d0, pdd] {
+                    for shift in (0..64).step_by(4).rev() {
+                        crate::serial::write_byte(b"0123456789abcdef"[(((v >> shift) & 0xf) as usize)]);
+                    }
+                    crate::serial::write_byte(b' ');
+                }
+                crate::serial::write_byte(b'\n');
+                let kernel_text = unsafe { core::ptr::read_volatile(bap as *const u8) };
+                crate::serial::write_byte(b'B');
                 let wrote = unsafe {
                     core::ptr::write_volatile(MAGIC_VA as *mut u32, 0xdead_beefu32);
                     core::ptr::read_volatile(MAGIC_VA as *const u32)
                 };
+                crate::serial::write_byte(b'C');
                 let translated = user.translate(MAGIC_VA) == Some(f);
+                crate::serial::write_byte(b'D');
                 let unmapped_ok = user.unmap_page(MAGIC_VA).is_ok() && user.translate(MAGIC_VA).is_none();
                 AddressSpace::kernel().activate();
+                crate::serial::write_byte(b'E');
                 aspace_ok = kernel_text == b'r'
                     && wrote == 0xdead_beef
                     && translated

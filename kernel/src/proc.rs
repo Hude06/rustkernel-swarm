@@ -193,12 +193,10 @@ impl Proc {
     }
 }
 
-static mut PROC: *mut Proc = core::ptr::null_mut();
-
-/// Point the syscalls at `p` (the scheduler, on every switch).
+/// Point this CPU's syscall view at `p` (the scheduler, on every switch).
 pub fn set_current(p: *mut Proc) {
-    // SAFETY: single CPU; only the scheduler writes this.
-    unsafe { PROC = p };
+    // SAFETY: the scheduler writes this CPU's slot on every switch.
+    crate::arch::smp::this().proc_mem = p;
 }
 
 /// Run `f` against the running process. Panics if none is installed (a
@@ -206,6 +204,7 @@ pub fn set_current(p: *mut Proc) {
 pub fn with<T>(f: impl FnOnce(&mut Proc) -> T) -> T {
     // SAFETY: single CPU; the pointer is the running task's boxed `Proc`.
     let p = unsafe {
+        let PROC = crate::arch::smp::this().proc_mem;
         if PROC.is_null() {
             panic!("proc::with before /init");
         }

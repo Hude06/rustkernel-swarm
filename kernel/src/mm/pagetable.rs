@@ -139,25 +139,34 @@ impl AddressSpace {
             zero_table(pml4.addr());
             zero_table(pdpt.addr());
             zero_table(pd.addr());
-            // Low half: only the first 2 MiB (the kernel image at 1 MiB, its
-            // statics and boot stack), supervisor-only, so the rest of the user
-            // half is free for user mappings and nothing there aliases kernel
-            // memory.
+            // Low half: clone the kernel image's 2 MiB pages (text, data, .bss
+            // and the per-CPU tables) supervisor-only, so ring-0 code running
+            // under this user CR3 can still reach the kernel stack and heap.
+            // The rest of the low half stays unmapped, so user mappings land on
+            // fresh frames; the direct map (PML4[256]) covers everything else.
             write(pml4.addr(), 0, ent(pdpt.addr(), PRESENT | WRITE));
-            // Clone ONLY the first 2 MiB of the identity map into PML4[0], and
-            // supervisor-only. Cloning the whole 4 GiB would make every low
-            // user mapping alias the identity frame that the frame allocator
-            // also hands out, so once the heap grew past phys 0x400000 it would
-            // clobber user text/brk. With only 2 MiB cloned, user mappings at
-            // or above 2 MiB get fresh frames; ring-0 code (syscall/exception
+            // Clone the kernel image's pages into PML4[0], supervisor-only.
+            // Cloning the whole 4 GiB would make every low user mapping alias
+            // the identity frame that the frame allocator also hands out, so
+            // once the heap grew past phys 0x400000 it would clobber user
+            // text/brk. With only the image cloned, user mappings at or above
+            // the image get fresh frames; ring-0 code (syscall/exception
             // handlers running under this user CR3) reaches the kernel stack
             // and heap through the direct map (PML4[256]) instead.
             let boot_pdpt = (read(boot_pml4().addr(), 0) & ADDR_MASK) as usize;
             let boot_pd = (read(boot_pdpt, 0) & ADDR_MASK) as usize;
-            // boot_pd[0] maps phys 0..2 MiB as one 2 MiB page; reuse it as-is
-            // (it carries no USER bit). pd[1..] stay zero, so 2 MiB..4 GiB is
-            // unmapped here and user mappings land on fresh frames.
-            write(pd.addr(), 0, read(boot_pd, 0) & !USER);
+            // Clone the 2 MiB pages that carry the kernel image (text, data,
+            // .bss and the per-CPU tables) as-is; they carry no USER bit. The
+            // rest stays unmapped, so user mappings land on fresh frames.
+            extern "C" {
+                /// The linker's end-of-kernel symbol.
+                static __kernel_end: u8;
+            }
+            let kend = &raw const __kernel_end as u64;
+            let n = ((kend + (2 << 20) - 1) >> 21) as usize;
+            for i in 0..n {
+                write(pd.addr(), i * 8, read(boot_pd, i * 8) & !USER);
+            }
             write(pdpt.addr(), 0, ent(pd.addr(), PRESENT | WRITE));
             // A second, private copy of the direct map for PML4[256], so the
             // kernel can still reach phys_to_virt() while this space is live.
@@ -178,7 +187,11 @@ impl AddressSpace {
     }
 
     /// Load this space's PML4 into CR3.
+    #[inline]
     pub fn activate(&self) {
+        // SAFETY: loading CR3 from this space's PML4 root; the mapping is kept
+        // live by `AddressSpace`. Inlined so the switch is a single instruction
+        // at each call site (a call/ret around it tripped a silent stall).
         unsafe {
             core::arch::asm!("mov cr3, {}", in(reg) self.pml4.addr(), options(nostack, preserves_flags));
         }
@@ -250,10 +263,15 @@ impl AddressSpace {
 
     /// The physical frame backing `virt`, or `None` when unmapped.
     pub fn translate(&self, virt: usize) -> Option<PhysFrame> {
+        crate::serial::write_byte(b'X');
         unsafe {
+            crate::serial::write_byte(b't');
             let pdpt = find_table(self.pml4.addr(), pml4_index(virt))?;
+            crate::serial::write_byte(b'u');
             let pd = find_table(pdpt, pdpt_index(virt))?;
+            crate::serial::write_byte(b'v');
             let entry = read(pd, pd_index(virt));
+            crate::serial::write_byte(b'w');
             if entry & PRESENT == 0 {
                 return None;
             }

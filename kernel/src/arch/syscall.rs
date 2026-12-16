@@ -40,14 +40,9 @@ const RFLAGS_AC: u64 = 1 << 18;
 ///   STAR[31:16] = kernel CS (the sysenter CS; unused here).
 const STAR_VALUE: u64 = ((USER_CS as u64) << 48) | (((USER_DS as u64) - 8) << 32) | (KERNEL_CS as u64);
 
-/// The top of the running task's kernel stack: `syscall_entry` switches to
-/// it (the `syscall` instruction does not change RSP), and the scheduler
-/// updates it, together with TSS.rsp0, on every switch.
-#[no_mangle]
-static mut KSTACK_TOP: usize = 0;
-/// The user RSP, parked for the two instructions between entry and the push.
-#[no_mangle]
-static mut USER_RSP_SCRATCH: usize = 0;
+/// The per-CPU syscall slots (user RSP, kernel stack top, syscall frame) live
+/// in the CPU's `Cpu` struct (arch/smp.rs), reached from the entry stub
+/// through GS with the fixed displacements asserted there.
 
 /// The user registers a `syscall` saved at the top of the task's kernel
 /// stack, lowest address first. `fork` copies it, `execve` rewrites it, and
@@ -95,14 +90,15 @@ global_asm!(
 syscall_entry:
     /* The CPU has already: RCX<-RIP, R11<-RFLAGS, RFLAGS &= ~FMASK (IF
        clear), CS/SS<-STAR. It does NOT switch stacks: RSP is still the user
-       stack. Park the user RSP, move to the ring-0 stack (single CPU, IF
-       off, so one scratch slot is enough), and keep the user RSP at the top
-       of the frame. Then build a uniform frame, call dispatch, restore, and
-       sysret. The six argument registers are pushed so they form a
-       contiguous Args block (a0 lowest). */
-    mov [rip + {user_rsp}], rsp
-    mov rsp, [rip + {kstack_top}]
-    push qword ptr [rip + {user_rsp}]  /* user RSP           */
+       stack. Park the user RSP in this CPU's slot, move to the ring-0 stack,
+       and keep the user RSP at the top of the frame. Then build a uniform
+       frame, call dispatch, restore, and sysret. The six argument registers
+       are pushed so they form a contiguous Args block (a0 lowest).
+       GS base points at this CPU's Cpu struct; the displacements 0/8/16 are
+       asserted in arch/smp.rs. */
+    mov qword ptr gs:[0], rsp                /* user_rsp (offset 0)      */
+    mov rsp, qword ptr gs:[8]              /* kstack_top (offset 8)   */
+    push qword ptr gs:[0]          /* user RSP                */
     push rax            /* nr                                */
     push rcx            /* user RIP                          */
     push r11            /* user RFLAGS                       */
@@ -122,7 +118,7 @@ syscall_entry:
        a0+48 a1+56 a2+64 a3+72 a4+80 a5+88, rflags+96 rip+104 nr+112 rsp+120 */
     mov rdi, [rsp + 112]   /* nr   */
     lea rsi, [rsp + 48]    /* Args */
-    mov [rip + {frame}], rsp /* frame base for rt_sigreturn */
+    mov qword ptr gs:[16], rsp       /* syscall_frame (offset 16)     */
     call {dispatch}
     mov [rsp + 112], rax   /* return value over the saved nr */
     call {sig_deliver}     /* run a ready signal handler before sysret */
@@ -175,37 +171,20 @@ context_switch:
     "#,
     dispatch = sym crate::syscall::table::dispatch,
     sig_deliver = sym crate::signal::deliver::deliver_exit_c,
-    user_rsp = sym SYSCALL_USER_RSP,
-    frame = sym SYSCALL_FRAME,
-    kstack_top = sym SYSCALL_KSTACK_TOP,
 );
 
-/// The kernel frame `syscall_entry` built for the current syscall: the
-/// saved user RIP is at +104 and the saved user RSP at +120. rt_sigreturn
-/// patches them in place.
-#[no_mangle]
-static mut SYSCALL_FRAME: u64 = 0;
-
-/// The current syscall's kernel frame base (see SYSCALL_FRAME).
+/// The current syscall's kernel frame base (see the entry stub).
 pub fn syscall_frame() -> usize {
-    // SAFETY: single CPU; only syscall_entry writes this, and we read it
-    // while dispatch runs on that very frame.
-    unsafe { SYSCALL_FRAME as usize }
+    // SAFETY: only syscall_entry writes this CPU's slot, and we read it while
+    // dispatch runs on that very frame.
+    super::smp::this().syscall_frame as usize
 }
 
 /// The user RSP the current syscall trapped with.
 pub fn user_rsp() -> u64 {
-    // SAFETY: single CPU; only syscall_entry writes this.
-    unsafe { SYSCALL_USER_RSP }
+    // SAFETY: only syscall_entry writes this CPU's slot.
+    super::smp::this().user_rsp
 }
-
-/// Scratch slot for the user RSP between `syscall` and the switch to the
-/// ring-0 stack. Only touched by `syscall_entry`, with IF clear.
-#[no_mangle]
-static mut SYSCALL_USER_RSP: u64 = 0;
-/// The stack `syscall_entry` runs dispatch on (the TSS rsp0 stack), set by `init`.
-#[no_mangle]
-static mut SYSCALL_KSTACK_TOP: u64 = 0;
 
 extern "C" {
     static syscall_exit: u8;
@@ -214,22 +193,22 @@ extern "C" {
 
 /// Point `syscall_entry` and the TSS at a task's kernel stack top.
 pub fn set_kernel_stack(top: usize) {
-    // SAFETY: single CPU, interrupts off in the kernel; plain stores.
-    unsafe { KSTACK_TOP = top };
-    // `syscall_entry` loads RSP from SYSCALL_KSTACK_TOP, so it must be the same
-    // stack `user_frame()` reads (KSTACK_TOP). Otherwise a task's syscall frame
-    // lands on the boot ring-0 stack while fork/execve read the task's own,
-    // and the child resumes with the wrong (initial) frame.
-    unsafe { SYSCALL_KSTACK_TOP = top as u64 };
+    // SAFETY: this CPU, interrupts off in the kernel; plain stores.
+    let cpu = super::smp::this();
+    cpu.kstack_top = top as u64;
+    // `syscall_entry` loads RSP from the same slot `user_frame()` reads, so a
+    // task's syscall frame never lands on another stack.
+    cpu.syscall_kstack_top = top as u64;
     super::gdt::set_rsp0(top as u64);
 }
 
 /// The running task's saved user registers (the top of its kernel stack).
 /// Only meaningful inside a syscall.
 pub fn user_frame() -> &'static mut UserFrame {
-    // SAFETY: KSTACK_TOP is the running task's stack top and syscall_entry put
+    // SAFETY: kstack_top is the running task's stack top and syscall_entry put
     // a UserFrame right below it; nothing else aliases it during the syscall.
-    unsafe { &mut *((KSTACK_TOP - USER_FRAME_SIZE) as *mut UserFrame) }
+    let top = super::smp::this().kstack_top as usize;
+    unsafe { &mut *((top - USER_FRAME_SIZE) as *mut UserFrame) }
 }
 
 /// Lay out a never-run task's kernel stack so that switching to it returns
@@ -322,8 +301,10 @@ fn rdmsr(msr: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-/// Program SCE, STAR, LSTAR and FMASK. Call once, after `arch::init`.
-pub fn init() {
+/// Program this CPU's SCE, STAR, LSTAR and FMASK, and point its syscall
+/// entry at the ring-0 stack. Call once per CPU (BSP in `kmain`, each AP in
+/// `ap_main`), after `arch::init` and that CPU's GDT/TSS load.
+pub fn per_cpu_init() {
     let efer = rdmsr(IA32_EFER);
     wrmsr(IA32_EFER, efer | EFER_SCE | EFER_LMA);
     wrmsr(IA32_STAR, STAR_VALUE);
@@ -332,17 +313,9 @@ pub fn init() {
     // assumes DF=0 (rep movs/stos) and must not single-step or alignment-check.
     // Blocking waits (pause, timer waits) re-enable IF around their loop.
     wrmsr(IA32_FMASK, RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_NT | RFLAGS_AC);
-    // SAFETY: written once here, before the first `syscall`; read only by
+    // SAFETY: written here, before this CPU's first `syscall`; read only by
     // `syscall_entry`.
-    unsafe { SYSCALL_KSTACK_TOP = super::gdt::ring0_stack_top() };
-    // The IDT has no gates for external interrupts yet. Mask both PICs so the
-    // ring-3 self-test can run with IF set without a spurious interrupt hitting
-    // an empty gate and double-faulting.
-    // SAFETY: programming the two 8259s' mask registers; interrupts are off here.
-    unsafe {
-        asm!("out 0x21, al", in("al") 0xffu8, options(nomem, nostack, preserves_flags));
-        asm!("out 0xa1, al", in("al") 0xffu8, options(nomem, nostack, preserves_flags));
-    }
+    super::smp::this().syscall_kstack_top = super::gdt::ring0_stack_top();
 }
 
 /// Jump to ring 3 at `rip`/`rsp` with interrupts on, via `iretq`. This is the

@@ -31,7 +31,15 @@ pub fn init() {
 
 pub fn write_byte(b: u8) {
     unsafe {
-        while inb(COM1 + 5) & 0x20 == 0 {}
+        // Bounded wait on the transmitter-hold-register-empty bit: a stuck LSR
+        // must not wedge the whole kernel, so give up after a while and write.
+        let mut spins = 0u32;
+        while inb(COM1 + 5) & 0x20 == 0 {
+            spins += 1;
+            if spins >= 0x4000_0000 {
+                break;
+            }
+        }
         outb(COM1, b);
     }
 }

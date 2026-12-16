@@ -67,6 +67,10 @@ pub struct Task {
     /// flag bits). 0 means "no signal": the task is auto-reaped on exit and
     /// is not waitable, as Linux's clone(2) with exit_signal 0 behaves.
     pub exit_signal: i32,
+    /// CPU affinity mask (bit per CPU; all ones = every CPU).
+    pub affinity: u64,
+    /// The CPU index this task runs on (u32::MAX = not running anywhere).
+    pub cpu: u32,
 }
 
 impl Task {
@@ -76,14 +80,65 @@ impl Task {
 }
 
 static mut TASKS: Vec<Box<Task>> = Vec::new();
-/// Pid of the running task (0 before /init).
-static mut CURRENT: u32 = 0;
+/// Pid of the task running per CPU (0 before that CPU has a task); see
+/// `crate::arch::smp::Cpu::current`.
 static mut NEXT_PID: u32 = 1;
 /// Where the boot context's RSP goes when /init first runs (never resumed).
 static mut BOOT_RSP: usize = 0;
+/// The global task-list lock. Held with interrupts off (see `with_tasks`);
+/// `DEPTH` makes it recursive for same-CPU nesting (the timer handler calls
+/// into signal delivery inside a locked section).
+static TLK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static mut TLK_DEPTH: usize = 0;
+
+#[inline]
+fn tlock() {
+    // SAFETY: callers hold interrupts off (with_tasks) or are the single CPU.
+    unsafe {
+        if TLK_DEPTH == 0 {
+            while TLK.swap(true, core::sync::atomic::Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
+        TLK_DEPTH += 1;
+    }
+}
+
+#[inline]
+fn tunlock() {
+    // SAFETY: as `tlock`.
+    unsafe {
+        TLK_DEPTH -= 1;
+        if TLK_DEPTH == 0 {
+            TLK.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Run `f` on the task list with the lock held and interrupts off, restoring
+/// the caller's IF state afterwards.
+fn with_tasks<R>(f: impl FnOnce(&mut Vec<Box<Task>>) -> R) -> R {
+    let flags: u64;
+    // SAFETY: pushfq/pop and cli/sti around the critical section.
+    unsafe {
+        core::arch::asm!("pushfq", "pop {0:x}", out(reg) flags, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("cli", options(nomem, preserves_flags));
+    }
+    tlock();
+    let r = f(tasks());
+    tunlock();
+    // SAFETY: restore IF if the caller had it on.
+    unsafe {
+        if flags & (1 << 9) != 0 {
+            core::arch::asm!("sti", options(nomem, preserves_flags));
+        }
+    }
+    r
+}
 #[allow(static_mut_refs)]
 fn tasks() -> &'static mut Vec<Box<Task>> {
-    // SAFETY: single CPU, no preemption: only one kernel path runs at a time.
+    // SAFETY: every access goes through `with_tasks` (lock + interrupts off)
+    // or runs on the one CPU that owns the task being touched.
     unsafe { &mut TASKS }
 }
 
@@ -93,7 +148,7 @@ fn index_of(pid: u32) -> Option<usize> {
 
 /// True when a task with this pid exists.
 pub fn has_pid(pid: u32) -> bool {
-    index_of(pid).is_some()
+    with_tasks(|ts| ts.iter().any(|t| t.pid == pid))
 }
 
 /// Add `sig` to task `pid`'s pending set (recording si_code and, for SIGCHLD,
@@ -101,27 +156,29 @@ pub fn has_pid(pid: u32) -> bool {
 /// it at once, as Linux does.
 pub fn add_pending(pid: u32, sig: usize, code: i32, chld: Option<(u32, i32)>) {
     let bit = 1u64 << (sig - 1);
-    if sig == crate::signal::SIGKILL && pid != current_pid() {
-        if let Some(i) = index_of(pid) {
-            let t = &mut tasks()[i];
-            t.state = State::Zombie(sig as i32);
-            for t2 in tasks().iter_mut() {
-                if t2.ppid == pid {
-                    t2.ppid = 1;
+    with_tasks(|ts| {
+        if sig == crate::signal::SIGKILL && pid != current_pid() {
+            if let Some(i) = ts.iter().position(|t| t.pid == pid) {
+                let t = &mut ts[i];
+                t.state = State::Zombie(sig as i32);
+                for t2 in ts.iter_mut() {
+                    if t2.ppid == pid {
+                        t2.ppid = 1;
+                    }
                 }
             }
+            return;
         }
-        return;
-    }
-    if let Some(i) = index_of(pid) {
-        tasks()[i].mem.sig.pending |= bit;
-        tasks()[i].mem.sig.codes[sig - 1] = code;
-        tasks()[i].mem.sig.from = current_pid();
-        if let Some((cpid, st)) = chld {
-            tasks()[i].mem.sig.chld_pid = cpid;
-            tasks()[i].mem.sig.chld_status = st;
+        if let Some(i) = ts.iter().position(|t| t.pid == pid) {
+            ts[i].mem.sig.pending |= bit;
+            ts[i].mem.sig.codes[sig - 1] = code;
+            ts[i].mem.sig.from = current_pid();
+            if let Some((cpid, st)) = chld {
+                ts[i].mem.sig.chld_pid = cpid;
+                ts[i].mem.sig.chld_status = st;
+            }
         }
-    }
+    });
 }
 
 /// The running task's restart block (SA_RESTART), taken.
@@ -151,7 +208,8 @@ pub fn tick_timers() {
 /// SIGCONT.
 pub fn stop_current() -> ! {
     current().state = State::Stopped;
-    match pick_next() {
+    let cpu = crate::arch::smp::this().index as usize;
+    match with_tasks(|_| pick_raw(cpu)) {
         Some(i) => switch_to(i),
         None => crate::halt(),
     }
@@ -160,32 +218,36 @@ pub fn stop_current() -> ! {
 
 /// Wake every task stopped on `sig == SIGCONT` delivery: called by kill.
 pub fn wake_stopped(pid: u32) {
-    if let Some(i) = index_of(pid) {
-        if tasks()[i].state == State::Stopped {
-            tasks()[i].state = State::Runnable;
+    with_tasks(|ts| {
+        if let Some(i) = ts.iter().position(|t| t.pid == pid) {
+            if ts[i].state == State::Stopped {
+                ts[i].state = State::Runnable;
+            }
         }
-    }
+    });
+    crate::arch::smp::kick(crate::arch::smp::cpu_mask());
 }
 
 /// kill(2) target selection: pid > 0 is that process, pid == 0 the caller's
 /// process group, pid < 0 the group -pid. Empty when no task matches.
 pub fn signal_group(pid: i64) -> Vec<u32> {
-    let ts = tasks();
-    if pid > 0 {
-        return ts.iter().filter(|t| t.pid as i64 == pid).map(|t| t.pid).collect();
-    }
-    let want = if pid == 0 {
-        index_of(current_pid()).map_or(0, |i| ts[i].mem.pgid)
-    } else {
-        (-pid) as u32
-    };
-    ts.iter().filter(|t| t.mem.pgid == want).map(|t| t.pid).collect()
+    with_tasks(|ts| {
+        if pid > 0 {
+            return ts.iter().filter(|t| t.pid as i64 == pid).map(|t| t.pid).collect();
+        }
+        let want = if pid == 0 {
+            index_of(current_pid()).map_or(0, |i| ts[i].mem.pgid)
+        } else {
+            (-pid) as u32
+        };
+        ts.iter().filter(|t| t.mem.pgid == want).map(|t| t.pid).collect()
+    })
 }
 
-/// The running task's pid (Linux's tgid; also its tid).
+/// The running task's pid (Linux's tgid; also its tid), per CPU.
 pub fn current_pid() -> u32 {
-    // SAFETY: plain read on a single CPU.
-    unsafe { CURRENT }
+    // SAFETY: plain read of this CPU's slot.
+    crate::arch::smp::this().current
 }
 
 /// The running task.
@@ -225,10 +287,9 @@ pub struct ProcInfo {
 /// Snapshot the process `pid` (0 = the running task), or None if it is gone.
 pub fn proc_info(pid: u32) -> Option<ProcInfo> {
     let target = if pid == 0 { current_pid() } else { pid };
-    // SAFETY: single CPU, no preemption during the snapshot.
-    unsafe {
+    with_tasks(|ts| {
         let i = index_of(target)?;
-        let t = &tasks()[i];
+        let t = &ts[i];
         Some(ProcInfo {
             pid: t.pid,
             comm: t.mem.comm,
@@ -249,13 +310,12 @@ pub fn proc_info(pid: u32) -> Option<ProcInfo> {
             state: t.state,
             nice: t.mem.nice,
         })
-    }
+    })
 }
 
 /// The pids of every live (not auto-reaped) task, in creation order.
 pub fn all_pids() -> Vec<u32> {
-    // SAFETY: single CPU.
-    unsafe { tasks().iter().filter(|t| !matches!(t.state, State::Gone)).map(|t| t.pid).collect() }
+    with_tasks(|ts| ts.iter().filter(|t| !matches!(t.state, State::Gone)).map(|t| t.pid).collect())
 }
 
 fn new_kstack() -> Box<[u128; KSTACK_WORDS]> {
@@ -267,7 +327,7 @@ fn new_kstack() -> Box<[u128; KSTACK_WORDS]> {
 }
 
 /// Make `next` the running task: everything but the stack swap.
-fn install(next: &mut Task) {
+fn install(next: &mut Task, cpu: usize) {
     next.mem.vm.space().activate();
     crate::mm::vma::set_current_ptr(&mut next.mem.vm);
     crate::proc::set_current(&mut *next.mem);
@@ -275,75 +335,95 @@ fn install(next: &mut Task) {
     asys::set_kernel_stack(next.kstack_top());
     next.fpu.restore();
     asys::write_fs_base(next.fs_base);
-    // SAFETY: single CPU.
-    unsafe { CURRENT = next.pid };
+    // SAFETY: this CPU's slot; the task now runs here.
+    let c = crate::arch::smp::this();
+    c.current = next.pid;
+    next.cpu = cpu as u32;
 }
 
 /// Switch from the running task (if any) to the task at index `ni`.
 fn switch_to(ni: usize) {
-    let save: *mut usize = match index_of(current_pid()) {
-        Some(ci) => {
-            if ci == ni {
+    let cpu = crate::arch::smp::this();
+    let ci = cpu.index as usize;
+    let save: *mut usize = match index_of(cpu.current) {
+        Some(cur_i) => {
+            if cur_i == ni {
                 return;
             }
-            let c = &mut tasks()[ci];
+            let c = &mut tasks()[cur_i];
             c.fpu.save();
             c.fs_base = asys::read_fs_base();
+            c.cpu = u32::MAX;
             &mut c.rsp
         }
-        // SAFETY: only the address of the static is taken.
-        None => unsafe { &raw mut BOOT_RSP },
+        // No task on this CPU yet: park the RSP in this CPU's own slot.
+        None => &raw mut cpu.save_slot,
     };
     let next = &mut tasks()[ni];
-    install(next);
+    install(next, ci);
     let rsp = next.rsp;
     // SAFETY: `rsp` was saved by `switch` or built by `prepare_stack` on the
-    // next task's live kernel stack; `save` points into a live Task (or BOOT_RSP).
+    // next task's live kernel stack; `save` points into a live Task (or this
+    // CPU's slot).
     unsafe { asys::switch(save, rsp) };
 }
 
-/// The next runnable task after the running one, round robin. Sleeping tasks
-/// (sleep_ticks in the future) are skipped.
-fn pick_next() -> Option<usize> {
+/// The next runnable task for `cpu`, round robin after the one running on
+/// it. Sleeping tasks and tasks already running on another CPU are skipped;
+/// a task whose affinity mask excludes `cpu` is skipped too. Call with the
+/// task lock held.
+fn pick_raw(cpu: usize) -> Option<usize> {
     let ts = tasks();
     let n = ts.len();
-    let now = ticks();
-    let start = index_of(current_pid()).map_or(0, |i| i + 1);
+    let now = unsafe { TICKS };
+    let cur = crate::arch::smp::this().current;
+    let start = index_of(cur).map_or(0, |i| i + 1);
     (0..n)
         .map(|k| (start + k) % n)
-        .find(|&i| ts[i].state == State::Runnable && ts[i].sleep_ticks <= now)
+        .find(|&i| {
+            let t = &ts[i];
+            t.state == State::Runnable
+                && t.sleep_ticks <= now
+                && t.cpu == u32::MAX
+                && (t.affinity & (1u64 << cpu)) != 0
+        })
+}
+
+/// Pick a task for `cpu` and switch to it, atomically. Returns false when
+/// nothing is runnable for this CPU.
+pub fn pick_and_switch(cpu: usize) -> bool {
+    with_tasks(|_| {
+        match pick_raw(cpu) {
+            Some(i) => { switch_to(i); true }
+            None => false,
+        }
+    })
 }
 
 /// Let another runnable task run; returns when this task is picked again.
-/// Blocking waits loop on this. With nothing runnable, halt until the next
-/// timer tick.
+/// Blocking waits loop on this. With nothing runnable for this CPU, the CPU
+/// goes idle (hlt) until a timer tick or a reschedule IPI.
 pub fn yield_now() {
+    let cpu = crate::arch::smp::this().index as usize;
     loop {
-        // cli spans pick_next AND switch_to so the timer cannot preempt
-        // between them. Otherwise a task picked here could exit (become a
-        // zombie) before we switch to it, and we would resume a zombie and
-        // hit the "never resumed" unreachable. The target re-enables IF when
-        // it is switched back to (right after its own switch_to returns).
-        unsafe { core::arch::asm!("cli", options(nomem, preserves_flags)) };
-        let picked = pick_next();
-        if let Some(i) = picked {
-            switch_to(i);
-            unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
+        if pick_and_switch(cpu) {
             return;
         }
-        unsafe { core::arch::asm!("sti", options(nomem, preserves_flags)) };
-        // SAFETY: interrupts on so the PIT wakes us; hlt returns on any IRQ.
-        unsafe { core::arch::asm!("hlt", options(nomem, preserves_flags)) };
+        crate::arch::smp::this().idle = true;
+        // SAFETY: hlt with IF set wakes on the next timer tick or IPI.
+        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+        crate::arch::smp::this().idle = false;
+        // The loop retries the pick; a reschedule IPI only needs to wake us.
     }
 }
 
-/// The current tick count (100 Hz PIT ticks).
+/// The current tick count (100 Hz ticks, advanced by any CPU's timer).
 fn ticks() -> u64 {
-    // SAFETY: single CPU; only the timer handler and syscall context touch it.
+    // SAFETY: only the timer handlers write it, under the task lock.
     unsafe { TICKS }
 }
 
-/// The monotonic millisecond clock derived from the 100 Hz PIT ticks; the
+/// The monotonic millisecond clock derived from the 100 Hz ticks; the
 /// nanosleep/clock_nanosleep deadlines are measured against it.
 pub fn ticks_ms() -> u64 {
     ticks() * 10
@@ -356,42 +436,47 @@ pub fn sleep(n: u64) {
     yield_now();
 }
 
-/// Ticks per scheduling slice.
-const SLICE_N: u64 = 3;
-
-/// The PIT timer tick: wake sleepers whose deadline passed and, every slice,
-/// switch to the next runnable task.
-pub fn timer_tick() {
-    // SAFETY: single CPU; the timer handler is the only writer.
-    unsafe {
-        TICKS += 1;
-        SLICE -= 1;
-    }
-    tick_timers();
-    let now = ticks();
-    let ts = tasks();
-    for t in ts.iter_mut() {
-        if t.sleep_ticks != 0 && t.sleep_ticks <= now {
-            t.sleep_ticks = 0;
-        }
-    }
-    // SAFETY: single CPU; the timer handler is the only writer.
-    let slice = unsafe { SLICE };
-    if slice == 0 {
-        unsafe { SLICE = SLICE_N };
-        // Only preempt a runnable task: switching away from a task that is
-        // exiting (Zombie/Gone) would resume it later and hit the
-        // "never resumed" unreachable.
-        if current().state == State::Runnable {
-            if let Some(i) = pick_next() {
-                switch_to(i);
+/// The timer tick for `cpu`: wake sleepers whose deadline passed and, every
+/// slice, switch to the next runnable task on this CPU.
+pub fn timer_tick(cpu: usize) {
+    let c = crate::arch::smp::this();
+    c.ticks += 1;
+    c.slice -= 1;
+    let woke = with_tasks(|ts| {
+        unsafe { TICKS += 1; }
+        tick_timers();
+        let now = ticks();
+        let mut woke = false;
+        for t in ts.iter_mut() {
+            if t.sleep_ticks != 0 && t.sleep_ticks <= now {
+                t.sleep_ticks = 0;
+                woke = true;
             }
         }
+        if c.slice == 0 {
+            c.slice = super::arch::timer::SLICE_N;
+            // Only preempt a runnable task: switching away from a task that is
+            // exiting (Zombie/Gone) would resume it later and hit the
+            // "never resumed" unreachable.
+            if c.current != 0 {
+                if let Some(ci) = index_of(c.current) {
+                    if ts[ci].state == State::Runnable {
+                        if let Some(j) = pick_raw(cpu) {
+                            switch_to(j);
+                        }
+                    }
+                }
+            }
+        }
+        woke
+    });
+    if woke {
+        // Wake any idle CPU so a woken task is picked up at once.
+        crate::arch::smp::kick(crate::arch::smp::cpu_mask());
     }
 }
 
 static mut TICKS: u64 = 0;
-static mut SLICE: u64 = SLICE_N;
 
 /// Create /init (pid 1) from a loaded image and run it. Never returns.
 pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, files: crate::syscall::proc::Proc) -> ! {
@@ -415,21 +500,27 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         restart: None,
         sleep_ticks: 0,
         exit_signal: SIGCHLD as i32,
+        affinity: u64::MAX,
+        cpu: u32::MAX,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
-    tasks().push(t);
-    let i = tasks().len() - 1;
+    let i = with_tasks(|ts| {
+        ts.push(t);
+        ts.len() - 1
+    });
     switch_to(i);
     unreachable!("the boot context is never resumed")
 }
 
 fn alloc_pid() -> u32 {
-    // SAFETY: single CPU.
-    unsafe {
-        let p = NEXT_PID;
-        NEXT_PID += 1;
-        p
-    }
+    with_tasks(|_| {
+        // SAFETY: under the task lock.
+        unsafe {
+            let p = NEXT_PID;
+            NEXT_PID += 1;
+            p
+        }
+    })
 }
 
 pub const CLONE_VM: u64 = 0x100;
@@ -483,9 +574,11 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         restart: None,
         sleep_ticks: 0,
         exit_signal,
+        affinity: parent.affinity,
+        cpu: u32::MAX,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
-    tasks().push(t);
+    with_tasks(|ts| ts.push(t));
     if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
         let v = pid as i32;
         crate::uaccess::copy_to_user(ptid, &v as *const i32 as *const u8, 4);
@@ -519,37 +612,42 @@ pub fn exit_current(status: i32) -> ! {
     let parent_pid = me.ppid;
     let exit_signal = me.exit_signal;
     let auto_reap = exit_signal == 0;
-    for t in tasks().iter_mut() {
-        if t.ppid == my_pid {
-            t.ppid = 1;
+    let cpu = crate::arch::smp::this().index as usize;
+    // The Gone/Zombie transition and the switch away happen under the task
+    // lock with interrupts off, so the timer cannot resume the exiting task
+    // and hit the "never resumed" unreachable.
+    let switched = with_tasks(|ts| {
+        for t in ts.iter_mut() {
+            if t.ppid == my_pid {
+                t.ppid = 1;
+            }
         }
-    }
-    // SAFETY: the Gone/Zombie transition and the switch away must not be
-    // preempted by the timer, or the exiting task can be resumed later and
-    // hit the "never resumed" unreachable. The task we switch to re-enables
-    // IF in its own yield_now.
-    unsafe { core::arch::asm!("cli", options(nomem, preserves_flags)) };
-    if auto_reap {
-        // clone(2) with exit_signal 0: no signal, not waitable by the parent.
-        // Mark it Gone: wait4/waitid skip it (parent sees ECHILD) and the
-        // scheduler never picks it. It is never freed (init does not reap).
-        current().state = State::Gone;
-        match pick_next() {
-            Some(i) => switch_to(i),
-            None => crate::halt(),
+        if auto_reap {
+            // clone(2) with exit_signal 0: no signal, not waitable by the
+            // parent. Mark it Gone: wait4/waitid skip it (parent sees ECHILD)
+            // and the scheduler never picks it. It is never freed.
+            current().state = State::Gone;
+            match pick_raw(cpu) {
+                Some(i) => { switch_to(i); return true; }
+                None => return false,
+            }
         }
-        unreachable!("a gone task is never resumed")
+        current().state = State::Zombie(status);
+        if exit_signal != 0 {
+            // SIGCHLD to the parent (Linux's wake_up_parent after change_pid).
+            add_pending(parent_pid, exit_signal as usize, crate::signal::deliver::CLD_EXITED, Some((my_pid, status)));
+        }
+        match pick_raw(cpu) {
+            Some(i) => { switch_to(i); true }
+            None => false,
+        }
+    });
+    if !switched {
+        // Nothing left to run on this CPU; other CPUs may still have work.
+        crate::arch::smp::kick(crate::arch::smp::cpu_mask());
+        crate::halt();
     }
-    current().state = State::Zombie(status);
-    if exit_signal != 0 {
-        // SIGCHLD to the parent (Linux's wake_up_parent after change_pid).
-        add_pending(parent_pid, exit_signal as usize, crate::signal::deliver::CLD_EXITED, Some((my_pid, status)));
-    }
-    match pick_next() {
-        Some(i) => switch_to(i),
-        None => crate::halt(), // nothing left to run
-    }
-    unreachable!("a zombie is never resumed")
+    unreachable!("an exiting task is never resumed")
 }
 
 const WNOHANG: usize = 1;
@@ -570,28 +668,36 @@ pub fn wait4(pid: i64, wstatus: usize, options: usize, rusage: usize) -> isize {
         return -ESRCH;
     }
     let me = current_pid();
+    let cpu = crate::arch::smp::this().index as usize;
     loop {
-        let matches = |t: &Task| t.ppid == me && !matches!(t.state, State::Gone) && (pid <= 0 || t.pid as i64 == pid);
-        let ts = tasks();
-        if !ts.iter().any(|t| matches(t)) {
-            return -ECHILD;
-        }
-        if let Some(i) = ts.iter().position(|t| matches(t) && matches!(t.state, State::Zombie(_))) {
-            let State::Zombie(status) = ts[i].state else { unreachable!() };
-            let cpid = ts[i].pid;
-            if wstatus != 0 && crate::uaccess::copy_to_user(wstatus, &status as *const i32 as *const u8, 4) != 0 {
-                return -EFAULT;
+        let r = with_tasks(|ts| {
+            let matches = |t: &Task| t.ppid == me && !matches!(t.state, State::Gone) && (pid <= 0 || t.pid as i64 == pid);
+            if !ts.iter().any(|t| matches(t)) {
+                return Err(-ECHILD);
             }
-            if rusage != 0 {
-                let z = [0u8; 144];
-                if crate::uaccess::copy_to_user(rusage, z.as_ptr(), z.len()) != 0 {
-                    return -EFAULT;
+            if let Some(i) = ts.iter().position(|t| matches(t) && matches!(t.state, State::Zombie(_))) {
+                let State::Zombie(status) = ts[i].state else { unreachable!() };
+                let cpid = ts[i].pid;
+                if wstatus != 0 && crate::uaccess::copy_to_user(wstatus, &status as *const i32 as *const u8, 4) != 0 {
+                    return Err(-EFAULT);
                 }
+                if rusage != 0 {
+                    let z = [0u8; 144];
+                    if crate::uaccess::copy_to_user(rusage, z.as_ptr(), z.len()) != 0 {
+                        return Err(-EFAULT);
+                    }
+                }
+                // Reap: frees its memory, page tables and kernel stack.
+                let t = ts.remove(i);
+                drop(t);
+                return Ok(cpid as isize);
             }
-            // Reap: frees its memory, page tables and kernel stack.
-            let t = ts.remove(i);
-            drop(t);
-            return cpid as isize;
+            Ok(0)
+        });
+        match r {
+            Err(e) => return e,
+            Ok(0) => {}
+            Ok(cpid) => return cpid,
         }
         if options & WNOHANG != 0 {
             return 0;
@@ -599,7 +705,7 @@ pub fn wait4(pid: i64, wstatus: usize, options: usize, rusage: usize) -> isize {
         if crate::signal::deliver::sig_ready() {
             return -EINTR;
         }
-        if pick_next().map_or(true, |i| tasks()[i].pid == me) {
+        if with_tasks(|ts| pick_raw(cpu).map_or(true, |i| ts[i].pid == me)) {
             // Nobody else can run: the children are all blocked forever.
             return -ECHILD;
         }
@@ -620,15 +726,16 @@ pub fn waitid(which: i32, upid: i32, infop: usize, options: usize, ru: usize) ->
         return -EINVAL;
     }
     let me = current_pid();
+    let cpu = crate::arch::smp::this().index as usize;
     loop {
-        let matches = |t: &Task| t.ppid == me && !matches!(t.state, State::Gone) && (which != 1 || t.pid as i32 == upid);
-        let ts = tasks();
-        if !ts.iter().any(|t| matches(t)) {
-            return -ECHILD;
-        }
-        if let Some(i) = ts.iter().position(|t| matches(t) && matches!(t.state, State::Zombie(_))) {
-            let State::Zombie(status) = ts[i].state else { unreachable!() };
-            if infop != 0 {
+        let r = with_tasks(|ts| {
+            let matches = |t: &Task| t.ppid == me && !matches!(t.state, State::Gone) && (which != 1 || t.pid as i32 == upid);
+            if !ts.iter().any(|t| matches(t)) {
+                return Err(-ECHILD);
+            }
+            if let Some(i) = ts.iter().position(|t| matches(t) && matches!(t.state, State::Zombie(_))) {
+                let State::Zombie(status) = ts[i].state else { unreachable!() };
+                if infop != 0 {
                 // x86-64 siginfo: ssi_signo@0, ssi_errno@4, ssi_code@8,
                 // then _sifields at 16 (8-aligned): si_pid@16, si_uid@20,
                 // si_status@24. 128 bytes, zeroed like clear_siginfo().
@@ -640,19 +747,26 @@ pub fn waitid(which: i32, upid: i32, infop: usize, options: usize, ru: usize) ->
                 let code = if status & 0x7f != 0 { status & 0x7f } else { (status >> 8) & 0xff };
                 si[24..28].copy_from_slice(&(code as i32).to_le_bytes());
                 if crate::uaccess::copy_to_user(infop, si.as_ptr(), si.len()) != 0 {
-                    return -EFAULT;
+                    return Err(-EFAULT);
                 }
             }
-            if ru != 0 {
-                let z = [0u8; 144];
-                if crate::uaccess::copy_to_user(ru, z.as_ptr(), z.len()) != 0 {
-                    return -EFAULT;
+                if ru != 0 {
+                    let z = [0u8; 144];
+                    if crate::uaccess::copy_to_user(ru, z.as_ptr(), z.len()) != 0 {
+                        return Err(-EFAULT);
+                    }
                 }
+                // Reap: frees its memory, page tables and kernel stack.
+                let t = ts.remove(i);
+                drop(t);
+                return Ok(0);
             }
-            // Reap: frees its memory, page tables and kernel stack.
-            let t = ts.remove(i);
-            drop(t);
-            return 0;
+            Ok(0)
+        });
+        match r {
+            Err(e) => return e,
+            Ok(0) => {}
+            Ok(_) => return 0,
         }
         if options & WNOHANG != 0 {
             return 0;
@@ -660,7 +774,7 @@ pub fn waitid(which: i32, upid: i32, infop: usize, options: usize, ru: usize) ->
         if crate::signal::deliver::sig_ready() {
             return -EINTR;
         }
-        if pick_next().map_or(true, |i| tasks()[i].pid == me) {
+        if with_tasks(|ts| pick_raw(cpu).map_or(true, |i| ts[i].pid == me)) {
             // Nobody else can run: the children are all blocked forever.
             return -ECHILD;
         }

@@ -145,6 +145,69 @@ irq_stubs:
     handler = sym irq,
 );
 
+global_asm!(
+    r#"
+    .section .text
+    .irp n, 128,129
+lapic_stub_\n:
+    push 0
+    push \n
+    jmp lapic_common
+    .endr
+
+lapic_common:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    cld
+    call {handler}
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 16
+    iretq
+
+    .section .rodata
+    .p2align 3
+    .global lapic_stubs
+lapic_stubs:
+    .irp n, 128,129
+    .quad lapic_stub_\n
+    .endr
+    "#,
+    handler = sym lapic_irq,
+);
+
+extern "C" {
+    /// Entry stubs for vectors 128-129 (LAPIC timer, reschedule IPI).
+    static lapic_stubs: [u64; 2];
+}
+
 /// What `isr_common` leaves on the stack: saved registers (last pushed first), the stub's
 /// vector and error code, then the CPU's interrupt frame.
 #[repr(C)]
@@ -232,6 +295,10 @@ pub(super) fn init() {
         for v in 32..48 {
             (*idt)[v] = Gate::new((*irqs)[v - 32], 0, 0);
         }
+        // LAPIC timer (128) and reschedule IPI (129).
+        let lapics = &raw const lapic_stubs;
+        (*idt)[128] = Gate::new((*lapics)[0], 0, 0);
+        (*idt)[129] = Gate::new((*lapics)[1], 0, 0);
         let ptr = DescriptorPointer { limit: (size_of::<[Gate; 256]>() - 1) as u16, base: idt as u64 };
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
 
@@ -333,9 +400,10 @@ extern "C" fn exception(f: &mut Frame) {
 }
 
 /// The PIC IRQ handler: end the interrupt and run the scheduler tick. Only
-/// IRQ0 (the PIT) is unmasked, so every IRQ is a timer tick.
+/// IRQ0 (the PIT) is unmasked, so every IRQ is a timer tick on the boot CPU.
 extern "C" fn irq(f: &mut Frame) {
     super::timer::eoi();
+    super::smp::pit_tick();
     // QEMU pushes CS/SS = 0x33/0x2b (the two TSS GDT slots) into the ring-3
     // interrupt frame on the first interrupt after a fresh entry into user
     // mode, and `iretq` to a zero descriptor #GPs. Normalize a user frame to
@@ -353,8 +421,27 @@ extern "C" fn irq(f: &mut Frame) {
     if crate::task::current_pid() == 0 {
         return; // no task yet (boot self-tests)
     }
-    crate::task::timer_tick();
+    crate::task::timer_tick(0);
     if f.cs & 3 == 3 {
+        crate::signal::deliver::deliver_isr(f);
+    }
+}
+
+/// The LAPIC vectors: 128 is this CPU's timer tick, 129 a reschedule IPI.
+/// Both normalize a ring-3 frame the way the PIC handler does.
+extern "C" fn lapic_irq(f: &mut Frame) {
+    if f.cs & 3 == 3 {
+        f.cs = USER_CS as u64;
+        f.ss = USER_DS as u64;
+    } else {
+        f.cs = KERNEL_CS as u64;
+        f.ss = KERNEL_DS as u64;
+    }
+    match f.vector {
+        128 => super::smp::timer_irq(),
+        _ => super::smp::ipi_irq(),
+    }
+    if f.cs & 3 == 3 && f.vector == 128 {
         crate::signal::deliver::deliver_isr(f);
     }
 }

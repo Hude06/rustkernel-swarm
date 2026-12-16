@@ -28,8 +28,6 @@ pub struct Proc {
     pub cwd: String,
 }
 
-static mut PROC: *mut Proc = core::ptr::null_mut();
-
 impl Proc {
     /// The copy a fork child gets: same root and cwd, every fd duplicated
     /// (sharing pipes).
@@ -38,10 +36,10 @@ impl Proc {
     }
 }
 
-/// Point the syscalls at `p` (the scheduler, on every switch).
+/// Point this CPU's fd-table view at `p` (the scheduler, on every switch).
 pub fn set_current(p: *mut Proc) {
-    // SAFETY: single CPU; only the scheduler writes this.
-    unsafe { PROC = p };
+    // SAFETY: the scheduler writes this CPU's slot on every switch.
+    crate::arch::smp::this().proc_files = p;
 }
 
 /// `path` made absolute against the cwd (not normalised).
@@ -73,8 +71,8 @@ pub fn init(root_node: &crate::fs::Node) -> Proc {
 
 /// Run `f` with the running task's files.
 pub fn with<T>(f: impl FnOnce(&mut Proc) -> T) -> T {
-    // SAFETY: single CPU; the pointer is the running task's boxed files.
-    match unsafe { PROC.as_mut() } {
+    // SAFETY: the pointer is this CPU's running task's boxed files.
+    match unsafe { crate::arch::smp::this().proc_files.as_mut() } {
         Some(p) => f(p),
         None => panic!("proc::with before /init"),
     }

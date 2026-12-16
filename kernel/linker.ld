@@ -9,10 +9,18 @@ PHDRS
     rodata PT_LOAD FLAGS(4);   /* r-- */
     data   PT_LOAD FLAGS(6);   /* rw- */
     note   PT_NOTE;
+    tramp  PT_LOAD FLAGS(5);   /* r-x: the AP trampoline at 0x8000 */
 }
 
 SECTIONS
 {
+    /* The AP bring-up trampoline: QEMU starts every AP here (SIPI vector
+       0x80) in 32-bit real mode. */
+    . = 0x8000;
+    .tramp : ALIGN(16) {
+        *(.tramp)
+    } :tramp
+
     . = 1M;
     __kernel_start = .;
 
