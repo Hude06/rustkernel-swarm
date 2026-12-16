@@ -2107,6 +2107,8 @@ def python():
     extra = [("bin", S_IFDIR | 0o755, None, None),
              ("bin/busybox", S_IFREG | 0o755, (REF / "busybox").read_bytes(), None),
              ("bin/sh", S_IFLNK | 0o777, b"busybox", None),
+             *[(f"bin/{a}", S_IFLNK | 0o777, b"busybox", None)
+               for a in ["tr", "echo", "cat", "seq", "head", "wc"]],
              ("bin/prog", S_IFREG | 0o755, wrapper.encode(), None),
              ("gen.py", S_IFREG | 0o644, script.encode(), None),
              ("lib64", S_IFDIR | 0o755, None, None),
