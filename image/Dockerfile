@@ -93,7 +93,8 @@ RUN set -e; g="$RK_REF/gcc"; mkdir -p "$g/usr/bin" "$g/usr/lib/x86_64-linux-gnu"
     && cp -a "$incd" "$g/usr/include" \
     && for f in libc.a libm.a crt1.o crti.o crtn.o Scrt1.o Mcrt1.o rcrt1.o gcrt1.o grcrt1.o; do \
          [ -e "$xlib/$f" ] && cp "$xlib/$f" "$g/usr/lib/x86_64-linux-gnu/"; done; \
-    for b in "$g/usr/bin/gcc" "$g/usr/bin/as" "$g/usr/bin/ld"; do \
+    for b in "$g/usr/bin/gcc" "$g/usr/bin/as" "$g/usr/bin/ld" \
+             "$g"/usr/libexec/gcc/x86_64-linux-gnu/*/cc1 "$g"/usr/libexec/gcc/x86_64-linux-gnu/*/collect2; do \
          ldd "$b" | awk '/=> \//{print $3}'; done | sort -u | while read -r l; do \
          cp "$l" "$g/libs/"; done; \
     echo "gcc toolchain staged from $gdir" >> "$RK_REF/VERSIONS" \
