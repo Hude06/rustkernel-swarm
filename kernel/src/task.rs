@@ -527,10 +527,8 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         cpu: u32::MAX,
     });
     t.rsp = asys::prepare_stack(t.kstack_top(), &frame);
-    let i = with_tasks(|ts| {
-        ts.push(t);
-        ts.len() - 1
-    });
+    tasks().push(t);
+    let i = tasks().len() - 1;
     switch_to(i);
     unreachable!("the boot context is never resumed")
 }

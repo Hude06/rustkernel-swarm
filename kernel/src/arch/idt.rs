@@ -395,7 +395,6 @@ extern "C" fn exception(f: &mut Frame) {
             crate::serial::write_byte(b"0123456789abcdef"[((*v >> shift) & 0xf) as usize]);
         }
     }
-    crate::serial::write_byte(b'\n');
     crate::halt();
 }
 

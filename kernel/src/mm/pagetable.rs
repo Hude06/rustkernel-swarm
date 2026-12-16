@@ -165,7 +165,7 @@ impl AddressSpace {
             let kend = &raw const __kernel_end as u64;
             let n = ((kend + (2 << 20) - 1) >> 21) as usize;
             for i in 0..n {
-                write(pd.addr(), i * 8, read(boot_pd, i * 8) & !USER);
+                write(pd.addr(), i, read(boot_pd, i) & !USER);
             }
             write(pdpt.addr(), 0, ent(pd.addr(), PRESENT | WRITE));
             // A second, private copy of the direct map for PML4[256], so the
