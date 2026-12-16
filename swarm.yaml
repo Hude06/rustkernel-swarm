@@ -16,7 +16,7 @@ verification:
   independent_reruns: 1
 
 environment:
-  image: "ghcr.io/hude06/rustkernel-check@sha256:4597fa4de7e520c5cbfee15a417ac0c3123548599b0a42e629b3811478134b4e"
+  image: "ghcr.io/hude06/rustkernel-check@sha256:8525473a1cd49e43cb1d879cb21c27177d0f0b040b89a6ef1a5ad87b93ebe282"
   description: "Debian 13 with qemu-system-x86_64 10.0, Rust 1.85.0 (x86_64-unknown-none), an x86-64 gcc 14, and the reference: Debian's Linux 6.12 kernel and busybox-static 1.37 in /opt/ref. Built from image/Dockerfile (linux/amd64)."
 
 check_types:
