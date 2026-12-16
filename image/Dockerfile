@@ -37,6 +37,38 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile mini
     && chmod -R a+rX /opt/rustup /opt/cargo \
     && rustc --version >> "$RK_REF/VERSIONS"
 
+# Pinned Python userland for the python milestone: astral-sh/python-build-standalone
+# install_only (x86_64-unknown-linux-gnu), fetched by URL and verified by sha256.
+# Installed under /opt/ref/python; the glibc runtime pieces the interpreter needs
+# (ld.so, libc, libm, libpthread, libdl, libutil) go under /opt/ref/pylibs so the
+# harness can pack them into the guest initramfs. The owner republishes the image;
+# see docs/IMAGE-UPDATE.md.
+ARG PYTHON_CPY=3.11.18
+ARG PYTHON_REL=20261215
+ARG PYTHON_SHA256=ef9f5f57239a37e2b2cb0d8b46224e0d42726a6cf052eb66031674138bc35388
+RUN curl -sSfL -o /tmp/pbs.tar.gz \
+      "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_REL}/cpython-${PYTHON_CPY}+${PYTHON_REL}-x86_64-unknown-linux-gnu-install_only.tar.gz" \
+    && echo "${PYTHON_SHA256}  /tmp/pbs.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/pbs.tar.gz -C "$RK_REF" \
+    && mkdir -p "$RK_REF/pylibs" \
+    && gdir=""; for d in /lib/x86_64-linux-gnu /usr/x86_64-linux-gnu/lib /x86_64-linux-gnu/lib; do \
+         [ -e "$d/libc.so.6" ] && gdir="$d" && break; done \
+    && [ -n "$gdir" ] \
+    && cp "$gdir/libc.so.6" "$gdir/libm.so.6" "$gdir/libpthread.so.0" "$gdir/libdl.so.2" \
+         "$gdir/libutil.so.1" "$RK_REF/pylibs/" \
+    && lddso=""; for d in /lib64 /usr/x86_64-linux-gnu/lib /x86_64-linux-gnu/lib; do \
+         [ -e "$d/ld-linux-x86-64.so.2" ] && lddso="$d" && break; done \
+    && [ -n "$lddso" ] \
+    && cp "$lddso/ld-linux-x86-64.so.2" "$RK_REF/pylibs/" \
+    && rm /tmp/pbs.tar.gz \
+    && echo "python cpython-${PYTHON_CPY}+${PYTHON_REL} install_only" >> "$RK_REF/VERSIONS" \
+    && sha256sum "$RK_REF/python/bin/python3.11" "$RK_REF/pylibs/ld-linux-x86-64.so.2" \
+         "$RK_REF/pylibs/libc.so.6" >> "$RK_REF/VERSIONS" \
+    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+         "$RK_REF/python/bin/python3.11" -c 'import json, re, threading, subprocess; print("python ok")' \
+           >> "$RK_REF/VERSIONS"; \
+       fi
+
 # One name for the x86-64 C compiler on both host arches.
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ] && ! command -v x86_64-linux-gnu-gcc >/dev/null; then \
         ln -s "$(command -v gcc)" /usr/local/bin/x86_64-linux-gnu-gcc; fi \
