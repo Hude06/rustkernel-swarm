@@ -19,6 +19,7 @@ const OFF_CHILD_TID: usize = 16;
 const OFF_PARENT_TID: usize = 24;
 const OFF_EXIT_SIGNAL: usize = 32;
 const OFF_STACK: usize = 40;
+const OFF_STACK_SIZE: usize = 48;
 const OFF_TLS: usize = 56;
 /// The kernel's clone_args size; larger sizes are E2BIG.
 const CLONE3_SIZE: i64 = 88;
@@ -50,7 +51,11 @@ pub fn call(args: &Args) -> isize {
     let parent_tid = u64::from_ne_bytes(buf[OFF_PARENT_TID..OFF_PARENT_TID + 8].try_into().unwrap());
     let exit_signal = u64::from_ne_bytes(buf[OFF_EXIT_SIGNAL..OFF_EXIT_SIGNAL + 8].try_into().unwrap());
     let stack = u64::from_ne_bytes(buf[OFF_STACK..OFF_STACK + 8].try_into().unwrap());
+    let stack_size = u64::from_ne_bytes(buf[OFF_STACK_SIZE..OFF_STACK_SIZE + 8].try_into().unwrap());
     let tls = u64::from_ne_bytes(buf[OFF_TLS..OFF_TLS + 8].try_into().unwrap());
+    // Linux sets the child's sp to stack + stack_size (the top of the region);
+    // glibc passes the base, so add the size back.
+    let newsp = if stack != 0 && stack_size != 0 { stack + stack_size } else { stack } as usize;
     if exit_signal == 0 && flags & CLONE_THREAD == 0 {
         // No signal and not a thread: the reference leaves no waitable child.
         return DETACHED_PID;
@@ -58,7 +63,7 @@ pub fn call(args: &Args) -> isize {
     crate::task::fork(
         flags,
         exit_signal as i32,
-        stack as usize,
+        newsp,
         parent_tid as usize,
         child_tid as usize,
         tls,
