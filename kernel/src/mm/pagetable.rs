@@ -139,25 +139,29 @@ impl AddressSpace {
             zero_table(pml4.addr());
             zero_table(pdpt.addr());
             zero_table(pd.addr());
-            // Low half: only the first 2 MiB (the kernel image at 1 MiB, its
-            // statics and boot stack), supervisor-only, so the rest of the user
-            // half is free for user mappings and nothing there aliases kernel
-            // memory.
+            // Low half: only the first 4 MiB (the kernel image at 1 MiB, its
+            // statics, the IDT and the boot stack, all below __kernel_end),
+            // supervisor-only, so the rest of the user half is free for user
+            // mappings and nothing there aliases kernel memory.
             write(pml4.addr(), 0, ent(pdpt.addr(), PRESENT | WRITE));
-            // Clone ONLY the first 2 MiB of the identity map into PML4[0], and
+            // Clone the first 4 MiB of the identity map into PML4[0], and
             // supervisor-only. Cloning the whole 4 GiB would make every low
             // user mapping alias the identity frame that the frame allocator
             // also hands out, so once the heap grew past phys 0x400000 it would
-            // clobber user text/brk. With only 2 MiB cloned, user mappings at
-            // or above 2 MiB get fresh frames; ring-0 code (syscall/exception
-            // handlers running under this user CR3) reaches the kernel stack
-            // and heap through the direct map (PML4[256]) instead.
+            // clobber user text/brk. With only 4 MiB cloned, user mappings at
+            // or above 4 MiB get fresh frames; ring-0 code (syscall/exception
+            // handlers running under this user CR3) reaches the kernel stack,
+            // the IDT and the heap through these entries and the direct map
+            // (PML4[256]). 4 MiB is the first 2 MiB boundary above
+            // __kernel_end: the boot stack and every static must stay reachable
+            // under a user CR3, or an interrupt there double-faults.
             let boot_pdpt = (read(boot_pml4().addr(), 0) & ADDR_MASK) as usize;
             let boot_pd = (read(boot_pdpt, 0) & ADDR_MASK) as usize;
-            // boot_pd[0] maps phys 0..2 MiB as one 2 MiB page; reuse it as-is
-            // (it carries no USER bit). pd[1..] stay zero, so 2 MiB..4 GiB is
-            // unmapped here and user mappings land on fresh frames.
+            // boot_pd[0..2] map phys 0..4 MiB as two 2 MiB pages; reuse them
+            // as-is (they carry no USER bit). pd[2..] stay zero, so 4 MiB..4 GiB
+            // is unmapped here and user mappings land on fresh frames.
             write(pd.addr(), 0, read(boot_pd, 0) & !USER);
+            write(pd.addr(), 1, read(boot_pd, 1) & !USER);
             write(pdpt.addr(), 0, ent(pd.addr(), PRESENT | WRITE));
             // A second, private copy of the direct map for PML4[256], so the
             // kernel can still reach phys_to_virt() while this space is live.
