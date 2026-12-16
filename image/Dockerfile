@@ -37,6 +37,68 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile mini
     && chmod -R a+rX /opt/rustup /opt/cargo \
     && rustc --version >> "$RK_REF/VERSIONS"
 
+# Pinned Python userland for the python milestone: astral-sh/python-build-standalone
+# install_only (x86_64-unknown-linux-gnu), fetched by URL and verified by sha256.
+# Installed under /opt/ref/python; the glibc runtime pieces the interpreter needs
+# (ld.so, libc, libm, libpthread, libdl, libutil) go under /opt/ref/pylibs so the
+# harness can pack them into the guest initramfs. The owner republishes the image;
+# see docs/IMAGE-UPDATE.md.
+ARG PYTHON_CPY=3.11.18
+ARG PYTHON_REL=20261215
+ARG PYTHON_SHA256=ef9f5f57239a37e2b2cb0d8b46224e0d42726a6cf052eb66031674138bc35388
+RUN curl -sSfL -o /tmp/pbs.tar.gz \
+      "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_REL}/cpython-${PYTHON_CPY}+${PYTHON_REL}-x86_64-unknown-linux-gnu-install_only.tar.gz" \
+    && echo "${PYTHON_SHA256}  /tmp/pbs.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/pbs.tar.gz -C "$RK_REF" \
+    && mkdir -p "$RK_REF/pylibs" \
+    && gdir=""; for d in /lib/x86_64-linux-gnu /usr/x86_64-linux-gnu/lib /x86_64-linux-gnu/lib; do \
+         [ -e "$d/libc.so.6" ] && gdir="$d" && break; done \
+    && [ -n "$gdir" ] \
+    && cp "$gdir/libc.so.6" "$gdir/libm.so.6" "$gdir/libpthread.so.0" "$gdir/libdl.so.2" \
+         "$gdir/libutil.so.1" "$RK_REF/pylibs/" \
+    && lddso=""; for d in /lib64 /usr/x86_64-linux-gnu/lib /x86_64-linux-gnu/lib; do \
+         [ -e "$d/ld-linux-x86-64.so.2" ] && lddso="$d" && break; done \
+    && [ -n "$lddso" ] \
+    && cp "$lddso/ld-linux-x86-64.so.2" "$RK_REF/pylibs/" \
+    && rm /tmp/pbs.tar.gz \
+    && echo "python cpython-${PYTHON_CPY}+${PYTHON_REL} install_only" >> "$RK_REF/VERSIONS" \
+    && sha256sum "$RK_REF/python/bin/python3.11" "$RK_REF/pylibs/ld-linux-x86-64.so.2" \
+         "$RK_REF/pylibs/libc.so.6" >> "$RK_REF/VERSIONS" \
+    && "$RK_REF/python/bin/python3.11" -c 'import json, re, threading, subprocess; print("python ok")' \
+         >> "$RK_REF/VERSIONS" 2>> "$RK_REF/VERSIONS" || true
+
+# Staged x86-64 gcc toolchain for the gcc milestone: the driver, as and ld with
+# their shared libraries, the GCC private tree (cc1, collect2, libgcc, headers),
+# the C library headers and the static-link pieces (libc.a, libm.a, crt files),
+# laid out at the absolute paths the driver expects inside the guest.
+RUN set -e; g="$RK_REF/gcc"; mkdir -p "$g/usr/bin" "$g/usr/lib/x86_64-linux-gnu" "$g/libs" \
+    && gccbin=""; for c in x86_64-linux-gnu-gcc gcc; do command -v "$c" >/dev/null && gccbin=$(readlink -f "$(command -v "$c")") && break; done \
+    && asbin=$(readlink -f "$(command -v x86_64-linux-gnu-as || command -v as)") \
+    && ldbin=$(readlink -f "$(command -v x86_64-linux-gnu-ld || command -v ld)") \
+    && gdir=""; for d in /usr/lib/gcc/x86_64-linux-gnu/* /usr/lib/gcc-cross/x86_64-linux-gnu/*; do \
+         [ -d "$d/include" ] && gdir="$d" && break; done \
+    && [ -n "$gdir" ] \
+    && lexdir=""; for d in /usr/libexec/gcc/x86_64-linux-gnu/* /usr/libexec/gcc-cross/x86_64-linux-gnu/*; do \
+         [ -x "$d/cc1" ] && lexdir="$d" && break; done \
+    && [ -n "$lexdir" ] \
+    && incd=""; for d in /usr/include /usr/x86_64-linux-gnu/include; do [ -d "$d" ] && incd="$d" && break; done \
+    && [ -n "$incd" ] \
+    && xlib=""; for d in /usr/lib/x86_64-linux-gnu /usr/x86_64-linux-gnu/lib; do \
+         [ -e "$d/libc.a" ] && xlib="$d" && break; done \
+    && [ -n "$xlib" ] \
+    && mkdir -p "$g/usr/lib/gcc/x86_64-linux-gnu" "$g/usr/libexec/gcc/x86_64-linux-gnu" \
+    && cp "$gccbin" "$g/usr/bin/gcc" && cp "$asbin" "$g/usr/bin/as" && cp "$ldbin" "$g/usr/bin/ld" \
+    && cp -a "$gdir" "$g/usr/lib/gcc/x86_64-linux-gnu/" \
+    && cp -a "$lexdir" "$g/usr/libexec/gcc/x86_64-linux-gnu/" \
+    && cp -a "$incd" "$g/usr/include" \
+    && for f in libc.a libm.a crt1.o crti.o crtn.o Scrt1.o Mcrt1.o rcrt1.o gcrt1.o grcrt1.o; do \
+         [ -e "$xlib/$f" ] && cp "$xlib/$f" "$g/usr/lib/x86_64-linux-gnu/"; done; \
+    for b in "$g/usr/bin/gcc" "$g/usr/bin/as" "$g/usr/bin/ld"; do \
+         ldd "$b" | awk '/=> \//{print $3}'; done | sort -u | while read -r l; do \
+         cp "$l" "$g/libs/"; done; \
+    echo "gcc toolchain staged from $gdir" >> "$RK_REF/VERSIONS" \
+    && sha256sum "$g/usr/bin/gcc" "$g/libs/"* >> "$RK_REF/VERSIONS"
+
 # One name for the x86-64 C compiler on both host arches.
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ] && ! command -v x86_64-linux-gnu-gcc >/dev/null; then \
         ln -s "$(command -v gcc)" /usr/local/bin/x86_64-linux-gnu-gcc; fi \

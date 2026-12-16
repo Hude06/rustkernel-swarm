@@ -1935,6 +1935,116 @@ def virtio_blk_ext2():
              f"--- ref disk\n{ref_tree}\n--- cand disk\n{cand_tree}")]
 
 
+def gcc_program(seed):
+    """A C source for milestone gcc, generated from the seed: integer LCG
+    accumulation, a float series, snprintf and string work. Only deterministic
+    values are printed."""
+    import random
+    r = random.Random(seed)
+    n_loop = r.randint(50, 400)
+    n_pi = r.randint(20, 200)
+    word = r.choice(["rustkernel", "gcc", "static", "kernel", "hello"])
+    return f'''#include <stdio.h>
+#include <string.h>
+
+int main(void) {{
+    unsigned s = {seed & 0x7fffffff}u;
+    long acc = 0;
+    for (int i = 0; i < {n_loop}; i++) {{
+        s = s * 1103515245u + 12345u;
+        acc = acc * 31 + (long)(s % 97u);
+    }}
+    printf("acc %ld\\n", acc);
+    double x = 0.0;
+    for (int i = 1; i <= {n_pi}; i++) x += 1.0 / ((double)i * (double)i);
+    printf("series %.10f\\n", x);
+    char buf[64];
+    snprintf(buf, sizeof buf, "n=%u mod %d", s, {r.randint(2, 99)});
+    puts(buf);
+    char w[32];
+    strcpy(w, "{word}");
+    for (int i = 0; w[i]; i++) w[i] = (w[i] >= 'a' && w[i] <= 'z') ? (char)(w[i] - 32) : w[i];
+    printf("up %s len %zu\\n", w, strlen(w));
+    printf("GCCOK\\n");
+    return 0;
+}}
+'''
+
+
+def gcc_tree():
+    """[(path, mode, data, dev)] for the staged toolchain under $RK_REF/gcc,
+    keeping the absolute paths the gcc driver expects (usr/bin, usr/lib/gcc,
+    usr/include, usr/lib/x86_64-linux-gnu); libs/ goes to /lib/x86_64-linux-gnu."""
+    root = REF / "gcc"
+    entries = []
+    import stat as _stat
+    for p in sorted(root.rglob("*")):
+        rel = str(p.relative_to(root))
+        if rel == "libs":
+            continue
+        st = p.lstat()
+        if _stat.S_ISLNK(st.st_mode):
+            entries.append((rel, S_IFLNK | 0o777, os.readlink(p).encode(), None))
+        elif _stat.S_ISDIR(st.st_mode):
+            entries.append((rel, S_IFDIR | 0o755, None, None))
+        else:
+            entries.append((rel, S_IFREG | (st.st_mode & 0o777), p.read_bytes(), None))
+    return entries
+
+
+@milestone
+def gcc():
+    """The image's x86-64 gcc toolchain (driver, as, ld, cc1/collect2 tree,
+    C headers, libc.a/libm.a and the crt files) packed at their absolute paths
+    in the guest: /init's child compiles a seeded C file with gcc -O1 -static,
+    runs it and prints its output plus the sha256 of the produced binary.
+    Needs execve of dynamic ELFs, fork, wait4 and everything gcc and the
+    compiled program call."""
+    seed = int(os.environ.get("SWARM_SEED", str(time.time_ns())))
+    src = gcc_program(seed)
+    wrapper = ("#!/bin/sh\n"
+               "export PATH=/usr/bin:/bin\n"
+               "cd /scratch\n"
+               "gcc -O1 -static -o prog /prog.c || { echo gcc-failed; exit 1; }\n"
+               "./prog\n"
+               "/bin/busybox sha256sum prog\n")
+    extra = [("bin", S_IFDIR | 0o755, None, None),
+             ("bin/busybox", S_IFREG | 0o755, (REF / "busybox").read_bytes(), None),
+             *[(f"bin/{a}", S_IFLNK | 0o777, b"busybox", None)
+               for a in ["sh", "sha256sum", "echo", "cat"]],
+             ("bin/prog", S_IFREG | 0o755, wrapper.encode(), None),
+             ("prog.c", S_IFREG | 0o644, src.encode(), None),
+             ("lib64", S_IFDIR | 0o755, None, None),
+             ("lib64/ld-linux-x86-64.so.2", S_IFREG | 0o755,
+              (REF / "pylibs" / "ld-linux-x86-64.so.2").read_bytes(), None),
+             ("lib", S_IFDIR | 0o755, None, None),
+             ("lib/x86_64-linux-gnu", S_IFDIR | 0o755, None, None)]
+    for lib in ["libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "libutil.so.1"]:
+        extra.append((f"lib/x86_64-linux-gnu/{lib}", S_IFREG | 0o755,
+                      (REF / "pylibs" / lib).read_bytes(), None))
+    for p in sorted((REF / "gcc" / "libs").iterdir()):
+        extra.append((f"lib/x86_64-linux-gnu/{p.name}", S_IFREG | 0o755, p.read_bytes(), None))
+    extra += gcc_tree()
+    init = build_program("exec_prog.c")
+    ir = initramfs(init, extra)
+    ref = qemu("ref", ir, 600)
+    kernel, err = build_kernel()
+    if kernel is None:
+        return [(False, "kernel builds", err)]
+    cand = qemu("cand", ir, 600, kernel=kernel)
+
+    def body(t):
+        m = re.search(r"@@prog\n(.*?)^@@done", t, re.S | re.M)
+        return m.group(1) if m else None
+    rb, cb = body(ref), body(cand)
+    if os.environ.get("RK_MILESTONE_DUMP"):
+        print("--- linux body ---", file=sys.stderr)
+        print(rb or "", file=sys.stderr)
+    return [(ran(rb, "GCCOK"), "Linux ran the program (harness self-check)", ref[-800:]),
+            (cb is not None and cb == rb, "gcc output matches Linux byte for byte",
+             f"--- Linux\n{rb}\n--- rustkernel\n{cb if cb is not None else cand[-1500:]}")]
+
+
 def cmd_milestone(args):
     name = args[0]
     if name not in MILESTONES:
