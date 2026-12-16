@@ -263,15 +263,10 @@ impl AddressSpace {
 
     /// The physical frame backing `virt`, or `None` when unmapped.
     pub fn translate(&self, virt: usize) -> Option<PhysFrame> {
-        crate::serial::write_byte(b'X');
         unsafe {
-            crate::serial::write_byte(b't');
             let pdpt = find_table(self.pml4.addr(), pml4_index(virt))?;
-            crate::serial::write_byte(b'u');
             let pd = find_table(pdpt, pdpt_index(virt))?;
-            crate::serial::write_byte(b'v');
             let entry = read(pd, pd_index(virt));
-            crate::serial::write_byte(b'w');
             if entry & PRESENT == 0 {
                 return None;
             }
