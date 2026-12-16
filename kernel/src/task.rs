@@ -536,9 +536,12 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
     let mut fpu = Box::new(FpuState::initial());
     fpu.save();
     let fs_base = if flags & CLONE_SETTLS != 0 { tls } else { asys::read_fs_base() };
-    // CLONE_VM (threads) shares the address space and the file table with the
-    // parent; a plain fork copies both.
-    let (mem, files) = if flags & CLONE_VM != 0 {
+    // A thread (CLONE_THREAD) shares the address space and the file table with
+    // the parent. Everything else — plain fork, vfork (CLONE_VM|CLONE_VFORK) and
+    // clone — copies both: a vfork child only execs or _exits, so it cannot tell
+    // the difference, and copying keeps its fd/close activity from clobbering the
+    // parent's shared table (and its exec from replacing the parent's image).
+    let (mem, files) = if is_thread {
         (Rc::clone(&parent.mem), Rc::clone(&parent.files))
     } else {
         (Rc::new((*parent.mem).clone()), Rc::new(parent.files.fork_clone()))
@@ -1046,9 +1049,19 @@ fn exec_data(data: &[u8], name: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], dept
     // Point of no return: switch to the new image.
     let t = current();
     vm.space().activate();
-    // SAFETY: single CPU; the task owns its Proc.
+    // SAFETY: single CPU. A plain fork owns its Proc (strong_count 1) and
+    // replaces the image in place. vfork / CLONE_VM share the parent's
+    // Rc<Proc>: replacing in place would corrupt the parent's address space,
+    // so the task takes a private copy carrying the inherited state and the
+    // syscall/VM current pointers are repointed at it.
     unsafe {
-        Rc::get_mut(&mut t.mem).unwrap_unchecked().exec_replace(vm, loaded.image_end, name);
+        if Rc::strong_count(&t.mem) == 1 {
+            Rc::get_mut(&mut t.mem).unwrap_unchecked().exec_replace(vm, loaded.image_end, name);
+        } else {
+            let fresh = crate::proc::Proc::exec_inherit(vm, loaded.image_end, &*Rc::as_ptr(&t.mem), name);
+            t.mem = Rc::new(fresh);
+            crate::proc::set_current(Rc::as_ptr(&t.mem) as *mut crate::proc::Proc);
+        }
         crate::mm::vma::set_current_ptr(vm_ptr(&t.mem));
     }
     // SAFETY: single CPU; the task owns its file table (or shares it, and
