@@ -64,8 +64,10 @@ RUN curl -sSfL -o /tmp/pbs.tar.gz \
     && echo "python cpython-${PYTHON_CPY}+${PYTHON_REL} install_only" >> "$RK_REF/VERSIONS" \
     && sha256sum "$RK_REF/python/bin/python3.11" "$RK_REF/pylibs/ld-linux-x86-64.so.2" \
          "$RK_REF/pylibs/libc.so.6" >> "$RK_REF/VERSIONS" \
-    && "$RK_REF/python/bin/python3.11" -c 'import json, re, threading, subprocess; print("python ok")' \
-         >> "$RK_REF/VERSIONS" 2>> "$RK_REF/VERSIONS" || true
+    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+         "$RK_REF/python/bin/python3.11" -c 'import json, re, threading, subprocess; print("python ok")' \
+           >> "$RK_REF/VERSIONS"; \
+       fi
 
 # One name for the x86-64 C compiler on both host arches.
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ] && ! command -v x86_64-linux-gnu-gcc >/dev/null; then \
