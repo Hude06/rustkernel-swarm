@@ -61,6 +61,12 @@ pub struct Task {
     pub argv: Vec<Vec<u8>>,
     /// CLONE_CHILD_CLEARTID: zeroed when the task exits.
     pub clear_child_tid: usize,
+    /// set_tid_address's pointer (Linux's per-thread `set_child_tid`): zeroed
+    /// and woken when THIS task exits. Per-task, not per-process: a thread's
+    /// exit must not clear another thread's word.
+    pub set_tid_ptr: usize,
+    /// Debug: the futex word address this task is Blocked on (0 = none).
+    pub futex_word: usize,
     /// ITIMER_REAL/alarm: microseconds left (0 = off), decremented by the
     /// timer interrupt; reaching 0 sends SIGALRM.
     pub timer_us: u64,
@@ -434,6 +440,7 @@ pub fn timer_tick() {
     let slice = unsafe { SLICE };
     if slice == 0 {
         unsafe { SLICE = SLICE_N };
+        hang_dump();
         // Only preempt a runnable task: switching away from a task that is
         // exiting (Zombie/Gone) would resume it later and hit the
         // "never resumed" unreachable.
@@ -443,6 +450,102 @@ pub fn timer_tick() {
             }
         }
     }
+}
+
+/// Debug: after 4000 ticks (40 s) with the program still running, dump every
+/// task's state and the word each Blocked task waits on, once.
+static mut HANG_DUMPED: bool = false;
+fn hang_dump() {
+    // SAFETY: single CPU; timer handler context.
+    unsafe {
+        if HANG_DUMPED || TICKS < 1500 {
+            return;
+        }
+        HANG_DUMPED = true;
+        crate::serial::write_bytes(b"\n@@HANGDUMP\n");
+        dec(tasks().len() as u32);
+        crate::serial::write_bytes(b" cur=");
+        dec(unsafe { CURRENT });
+        crate::serial::write_bytes(b" next=");
+        dec(unsafe { NEXT_PID });
+        for t in tasks().iter() {
+            crate::serial::write_bytes(b"T pid=");
+            dec(t.pid);
+            crate::serial::write_bytes(b" tid=");
+            dec(t.tid);
+            crate::serial::write_bytes(b" st=");
+            dec(match t.state {
+                State::Runnable => 0,
+                State::Blocked => 1,
+                State::Stopped => 2,
+                State::Zombie(_) => 3,
+                State::Gone => 4,
+            });
+            crate::serial::write_bytes(b" fw=");
+            hex64(t.futex_word as u64);
+            if t.state == State::Blocked && t.futex_word != 0 {
+                let mut w = [0u8; 4];
+                if crate::uaccess::copy_from_user(w.as_mut_ptr(), t.futex_word, 4) == 0 {
+                    crate::serial::write_bytes(b" word=");
+                    hex(u32::from_ne_bytes(w));
+                }
+                if t.futex_word >= 8 {
+                    let mut b = [0u8; 16];
+                    if crate::uaccess::copy_from_user(b.as_mut_ptr(), t.futex_word - 8, 16) == 0 {
+                        crate::serial::write_bytes(b" ctx=");
+                        for i in 0..4 {
+                            let mut ww = [0u8; 4];
+                            ww.copy_from_slice(&b[i * 4..i * 4 + 4]);
+                            hex64(u32::from_ne_bytes(ww) as u64);
+                            crate::serial::write_byte(b' ');
+                        }
+                    }
+                }
+            }
+            crate::serial::write_bytes(b"\n");
+            // The task's saved user frame lives at the top of its kernel stack.
+            let f = unsafe {
+                &*((t.kstack_top() - crate::arch::syscall::USER_FRAME_SIZE) as *const crate::arch::syscall::UserFrame)
+            };
+            crate::serial::write_bytes(b" rip=");
+            hex64(f.rip);
+            crate::serial::write_bytes(b" rsp=");
+            hex64(f.rsp);
+        }
+        crate::syscall::sys::futex::dump_waiters();
+    }
+}
+
+fn hex(v: u32) {
+    for shift in (28..32).rev() {
+        crate::serial::write_byte(b"0123456789abcdef"[((v >> shift) & 0xf) as usize]);
+    }
+}
+fn dec(v: u32) {
+    if v == 0 {
+        crate::serial::write_byte(b'0');
+        return;
+    }
+    let mut b = [0u8; 10];
+    let mut i = 10;
+    let mut v = v;
+    while v > 0 {
+        i -= 1;
+        b[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    crate::serial::write_bytes(&b[i..]);
+}
+fn hex64(v: u64) {
+    for shift in (0..16).rev() {
+        crate::serial::write_byte(b"0123456789abcdef"[((v >> (shift * 4)) & 0xf) as usize]);
+    }
+}
+pub fn hex64_pub(v: u64) {
+    hex64(v);
+}
+pub fn dec_pub(v: u32) {
+    dec(v);
 }
 
 /// Make a blocked task runnable again (FUTEX_WAKE). Waiters are identified by
@@ -480,6 +583,8 @@ pub fn start_init(vm: crate::mm::vma::VmaSpace, loaded: &crate::exec::Loaded, fi
         exe: String::from("/init"),
         argv: alloc::vec![Vec::from("/init")],
         clear_child_tid: 0,
+        set_tid_ptr: 0,
+        futex_word: 0,
         timer_us: 0,
         restart: None,
         sleep_ticks: 0,
@@ -560,6 +665,8 @@ pub fn fork(flags: u64, exit_signal: i32, newsp: usize, ptid: usize, ctid: usize
         exe: parent.exe.clone(),
         argv: parent.argv.clone(),
         clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
+        set_tid_ptr: 0,
+        futex_word: 0,
         timer_us: 0,
         restart: None,
         sleep_ticks: 0,
@@ -594,12 +701,12 @@ pub fn exit_current(status: i32) -> ! {
         // pthread_join waits on this word: wake it (CLONE_CHILD_CLEARTID).
         crate::syscall::sys::futex::wake_addr(me.clear_child_tid, 1);
     }
-    // set_tid_address's word, if any: same zero-and-wake.
-    let ct = crate::proc::with(|p| p.clear_child_tid);
-    if ct != 0 {
+    // set_tid_address's word (this task's own set_child_tid), if any: same
+    // zero-and-wake. Per-task: a thread's exit must not clear another's word.
+    if me.set_tid_ptr != 0 {
         let z = 0i32;
-        crate::uaccess::copy_to_user(ct as usize, &z as *const i32 as *const u8, 4);
-        crate::syscall::sys::futex::wake_addr(ct as usize, 1);
+        crate::uaccess::copy_to_user(me.set_tid_ptr, &z as *const i32 as *const u8, 4);
+        crate::syscall::sys::futex::wake_addr(me.set_tid_ptr, 1);
     }
     // Close every fd now so pipe readers see EOF; a thread (shared file table)
     // leaves the descriptors open, as Linux does. Memory goes when reaped
@@ -664,12 +771,11 @@ pub fn exit_group(status: i32) -> ! {
             crate::uaccess::copy_to_user(me.clear_child_tid, &z as *const i32 as *const u8, 4);
             crate::syscall::sys::futex::wake_addr(me.clear_child_tid, 1);
         }
-    }
-    let ct = crate::proc::with(|p| p.clear_child_tid);
-    if ct != 0 {
-        let z = 0i32;
-        crate::uaccess::copy_to_user(ct as usize, &z as *const i32 as *const u8, 4);
-        crate::syscall::sys::futex::wake_addr(ct as usize, 1);
+        if me.set_tid_ptr != 0 {
+            let z = 0i32;
+            crate::uaccess::copy_to_user(me.set_tid_ptr, &z as *const i32 as *const u8, 4);
+            crate::syscall::sys::futex::wake_addr(me.set_tid_ptr, 1);
+        }
     }
     // Reparent the group's children to init, as exit_current does for one task.
     // SAFETY: the Gone/Zombie transition, the SIGCHLD send and the switch away
@@ -1057,6 +1163,7 @@ fn exec_data(data: &[u8], name: &str, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], dept
     t.exe = String::from(name);
     t.argv = argv;
     t.clear_child_tid = 0;
+    t.set_tid_ptr = 0;
     t.rseq = (0, 0, 0);
     t.fs_base = 0;
     asys::write_fs_base(0);
