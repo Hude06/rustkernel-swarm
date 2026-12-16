@@ -69,6 +69,39 @@ RUN curl -sSfL -o /tmp/pbs.tar.gz \
            >> "$RK_REF/VERSIONS"; \
        fi
 
+# Staged x86-64 gcc toolchain for the gcc milestone: the driver, as and ld with
+# their shared libraries, the GCC private tree (cc1, collect2, libgcc, headers),
+# the C library headers and the static-link pieces (libc.a, libm.a, crt files),
+# laid out at the absolute paths the driver expects inside the guest.
+RUN set -e; g="$RK_REF/gcc"; mkdir -p "$g/usr/bin" "$g/usr/lib/x86_64-linux-gnu" "$g/libs" \
+    && gccbin=""; for c in x86_64-linux-gnu-gcc gcc; do command -v "$c" >/dev/null && gccbin=$(readlink -f "$(command -v "$c")") && break; done \
+    && asbin=$(readlink -f "$(command -v x86_64-linux-gnu-as || command -v as)") \
+    && ldbin=$(readlink -f "$(command -v x86_64-linux-gnu-ld || command -v ld)") \
+    && gdir=""; for d in /usr/lib/gcc/x86_64-linux-gnu/* /usr/lib/gcc-cross/x86_64-linux-gnu/*; do \
+         [ -d "$d/include" ] && gdir="$d" && break; done \
+    && [ -n "$gdir" ] \
+    && lexdir=""; for d in /usr/libexec/gcc/x86_64-linux-gnu/* /usr/libexec/gcc-cross/x86_64-linux-gnu/*; do \
+         [ -x "$d/cc1" ] && lexdir="$d" && break; done \
+    && [ -n "$lexdir" ] \
+    && incd=""; for d in /usr/include /usr/x86_64-linux-gnu/include; do [ -d "$d" ] && incd="$d" && break; done \
+    && [ -n "$incd" ] \
+    && xlib=""; for d in /usr/lib/x86_64-linux-gnu /usr/x86_64-linux-gnu/lib; do \
+         [ -e "$d/libc.a" ] && xlib="$d" && break; done \
+    && [ -n "$xlib" ] \
+    && mkdir -p "$g/usr/lib/gcc/x86_64-linux-gnu" "$g/usr/libexec/gcc/x86_64-linux-gnu" \
+    && cp "$gccbin" "$g/usr/bin/gcc" && cp "$asbin" "$g/usr/bin/as" && cp "$ldbin" "$g/usr/bin/ld" \
+    && cp -a "$gdir" "$g/usr/lib/gcc/x86_64-linux-gnu/" \
+    && cp -a "$lexdir" "$g/usr/libexec/gcc/x86_64-linux-gnu/" \
+    && cp -a "$incd" "$g/usr/include" \
+    && for f in libc.a libm.a crt1.o crti.o crtn.o Scrt1.o Mcrt1.o rcrt1.o gcrt1.o grcrt1.o; do \
+         [ -e "$xlib/$f" ] && cp "$xlib/$f" "$g/usr/lib/x86_64-linux-gnu/"; done; \
+    for b in "$g/usr/bin/gcc" "$g/usr/bin/as" "$g/usr/bin/ld" \
+             "$g"/usr/libexec/gcc/x86_64-linux-gnu/*/cc1 "$g"/usr/libexec/gcc/x86_64-linux-gnu/*/collect2; do \
+         ldd "$b" | awk '/=> \//{print $3}'; done | sort -u | while read -r l; do \
+         cp "$l" "$g/libs/"; done; \
+    echo "gcc toolchain staged from $gdir" >> "$RK_REF/VERSIONS" \
+    && sha256sum "$g/usr/bin/gcc" "$g/libs/"* >> "$RK_REF/VERSIONS"
+
 # One name for the x86-64 C compiler on both host arches.
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ] && ! command -v x86_64-linux-gnu-gcc >/dev/null; then \
         ln -s "$(command -v gcc)" /usr/local/bin/x86_64-linux-gnu-gcc; fi \
