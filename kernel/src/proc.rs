@@ -191,6 +191,46 @@ impl Proc {
         self.brk_cur = brk;
         self.reset_on_exec(path);
     }
+
+    /// A fresh Proc for an exec that must NOT mutate a shared Proc (vfork /
+    /// CLONE_VM share the parent's `Rc<Proc>`): it carries over the state exec
+    /// keeps (umask, pgid, sid, rlimits, creds, ...) and resets the exec-state,
+    /// around the new image `vm` whose segments end at `image_end`.
+    pub fn exec_inherit(vm: VmaSpace, image_end: usize, other: &Proc, path: &str) -> Proc {
+        let brk = BRK_START.max(page_align_up(image_end));
+        let mut p = Proc {
+            vm,
+            brk_start: brk,
+            brk_cur: brk,
+            umask: other.umask,
+            fs_base: 0,
+            gs_base: 0,
+            sig: SigState::new(),
+            clear_child_tid: 0,
+            robust_list: 0,
+            rseq: (0, 0, 0),
+            pgid: other.pgid,
+            sid: other.sid,
+            comm: [0u8; 16],
+            rlimits: other.rlimits,
+            dumpable: other.dumpable,
+            no_new_privs: other.no_new_privs,
+            child_subreaper: other.child_subreaper,
+            pdeathsig: other.pdeathsig,
+            keepcaps: other.keepcaps,
+            cred: other.cred,
+            groups: other.groups.clone(),
+            personality: other.personality,
+            mempolicy_mode: other.mempolicy_mode,
+            mempolicy_mask: other.mempolicy_mask,
+            seccomp: other.seccomp.clone(),
+            traced: other.traced,
+            nice: other.nice,
+            ldt_used: other.ldt_used.clone(),
+        };
+        p.reset_on_exec(path);
+        p
+    }
 }
 
 static mut PROC: *mut Proc = core::ptr::null_mut();
