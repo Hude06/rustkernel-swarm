@@ -28,6 +28,13 @@ pub fn call(args: &Args) -> isize {
         }
         match of.write(&buf) {
             Ok(k) => k as isize,
+            // A ready signal ends the wait; SA_RESTART re-runs the syscall.
+            Err(e) if e == EINTR => {
+                if crate::signal::deliver::would_restart() {
+                    crate::task::set_restart(1, *args);
+                }
+                -EINTR
+            }
             Err(e) => -e,
         }
     })

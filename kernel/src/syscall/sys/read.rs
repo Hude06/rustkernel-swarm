@@ -39,6 +39,14 @@ pub fn call(args: &Args) -> isize {
                     k as isize
                 }
             }
+            // A ready signal ends the wait; SA_RESTART re-runs the syscall
+            // after the handler (rt_sigreturn re-dispatches it).
+            Err(e) if e == EINTR => {
+                if crate::signal::deliver::would_restart() {
+                    crate::task::set_restart(0, *args);
+                }
+                -EINTR
+            }
             Err(e) => -e,
         }
     })

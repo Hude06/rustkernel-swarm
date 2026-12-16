@@ -1041,20 +1041,33 @@ impl ReadFile for OpenFile {
                 return Ok(0);
             }
             loop {
-                {
-                    let mut pr = p.borrow_mut();
-                    if !pr.buf.is_empty() {
-                        let n = core::cmp::min(buf.len(), pr.buf.len());
-                        buf[..n].copy_from_slice(&pr.buf[..n]);
-                        pr.buf.drain(..n);
-                        return Ok(n);
+                // try_borrow: the pipe RefCell is shared and the timer can
+                // preempt, so never borrow_mut blindly; if another context
+                // holds it, yield and retry.
+                let mut pr = match p.try_borrow_mut() {
+                    Ok(pr) => pr,
+                    Err(_) => {
+                        crate::task::yield_now();
+                        continue;
                     }
-                    if pr.writers() == 0 {
-                        return Ok(0); // every write end closed: EOF
-                    }
-                    if self.flags & O_NONBLOCK != 0 {
-                        return Err(EAGAIN);
-                    }
+                };
+                if !pr.buf.is_empty() {
+                    let n = core::cmp::min(buf.len(), pr.buf.len());
+                    buf[..n].copy_from_slice(&pr.buf[..n]);
+                    pr.buf.drain(..n);
+                    return Ok(n);
+                }
+                if pr.writers() == 0 {
+                    return Ok(0); // every write end closed: EOF
+                }
+                if self.flags & O_NONBLOCK != 0 {
+                    return Err(EAGAIN);
+                }
+                drop(pr);
+                // A ready signal ends the wait (EINTR; SA_RESTART is handled
+                // by the read syscall).
+                if crate::signal::deliver::sig_ready() {
+                    return Err(EINTR);
                 }
                 // Empty with writers left: let them run.
                 crate::task::yield_now();
@@ -1132,21 +1145,34 @@ impl WriteFile for OpenFile {
         if let Some(p) = self.pipe.clone() {
             let mut done = 0;
             loop {
-                {
-                    let mut pr = p.borrow_mut();
-                    if pr.readers() == 0 {
-                        return if done > 0 { Ok(done) } else { Err(EPIPE) };
+                let mut pr = match p.try_borrow_mut() {
+                    Ok(pr) => pr,
+                    Err(_) => {
+                        crate::task::yield_now();
+                        continue;
                     }
-                    let room = PIPE_CAPACITY.saturating_sub(pr.buf.len());
-                    let n = room.min(buf.len() - done);
-                    pr.buf.extend_from_slice(&buf[done..done + n]);
-                    done += n;
-                    if done == buf.len() {
-                        return Ok(done);
-                    }
-                    if self.flags & O_NONBLOCK != 0 {
-                        return if done > 0 { Ok(done) } else { Err(EAGAIN) };
-                    }
+                };
+                if pr.readers() == 0 {
+                    // SIGPIPE to the writer (default: terminate); the
+                    // delivery happens on the way back to user mode.
+                    crate::signal::deliver::send(crate::task::current_pid(), 13, crate::signal::deliver::SI_KERNEL, None).ok();
+                    return if done > 0 { Ok(done) } else { Err(EPIPE) };
+                }
+                let room = PIPE_CAPACITY.saturating_sub(pr.buf.len());
+                let n = room.min(buf.len() - done);
+                pr.buf.extend_from_slice(&buf[done..done + n]);
+                done += n;
+                if done == buf.len() {
+                    return Ok(done);
+                }
+                if self.flags & O_NONBLOCK != 0 {
+                    return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                }
+                drop(pr);
+                // A ready signal ends the wait (EINTR; SA_RESTART is handled
+                // by the write syscall).
+                if crate::signal::deliver::sig_ready() {
+                    return Err(EINTR);
                 }
                 // Full with readers left: let them drain it.
                 crate::task::yield_now();

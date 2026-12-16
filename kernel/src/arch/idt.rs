@@ -234,6 +234,7 @@ pub(super) fn init() {
         }
         let ptr = DescriptorPointer { limit: (size_of::<[Gate; 256]>() - 1) as u16, base: idt as u64 };
         asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
+
     }
 }
 
@@ -342,12 +343,18 @@ extern "C" fn irq(f: &mut Frame) {
     if f.cs & 3 == 3 {
         f.cs = USER_CS as u64;
         f.ss = USER_DS as u64;
-    } else if f.cs != KERNEL_CS as u64 || f.ss != KERNEL_DS as u64 {
-        // Kernel-mode frame: the pushed CS/SS can land one GDT slot high
-        // (0x10/0x18 instead of 0x08/0x10), which makes the trailing iretq #GP
-        // on the data selector. Restore the real ring-0 segments.
+    } else {
+        // A timer IRQ that lands while the interrupted context is in kernel
+        // mode can carry the TSS slot pair (cs=8/ss=0x18) in its frame;
+        // `iretq` to that mix #GPs. Force the real kernel pair.
         f.cs = KERNEL_CS as u64;
         f.ss = KERNEL_DS as u64;
     }
+    if crate::task::current_pid() == 0 {
+        return; // no task yet (boot self-tests)
+    }
     crate::task::timer_tick();
+    if f.cs & 3 == 3 {
+        crate::signal::deliver::deliver_isr(f);
+    }
 }
