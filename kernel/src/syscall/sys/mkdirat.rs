@@ -20,6 +20,15 @@ pub fn call(args: &Args) -> isize {
         }
         let d = vfs::inode(vfs::InodeKind::Dir, S_IFDIR | (mode & 0o1777 & !umask));
         let nlen = name.len();
+        {
+            let par = parent.borrow();
+            let mut dn = d.borrow_mut();
+            dn.ext2 = par.ext2;
+            if par.ext2 {
+                dn.size = Some(crate::fs::ext2::block_size());
+                dn.ext2_pad = crate::fs::ext2::block_size() - 24;
+            }
+        }
         parent.borrow_mut().children.insert(name, d);
         vfs::ext2_dir_add(&parent, nlen);
         Ok(0)

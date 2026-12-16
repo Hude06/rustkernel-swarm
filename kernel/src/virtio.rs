@@ -324,7 +324,7 @@ fn request(off: u64, buf: &mut [u8], is_read: bool) {
         let status = (d.scratch_v + d.scratch_len - 1) as *mut u8;
         let hdr_p = d.scratch_p + d.scratch_len - 64;
         let status_p = d.scratch_p + d.scratch_len - 1;
-        ptr::write_volatile(hdr as *mut u32, 0); // type = 0 (in)
+        ptr::write_volatile(hdr as *mut u32, if is_read { 0 } else { 1 }); // type: 0=in, 1=out
         ptr::write_volatile(hdr.add(4) as *mut u32, 0); // reserved
         ptr::write_volatile(hdr.add(8) as *mut u64, sector); // sector (u64)
         // Data into the scratch head.

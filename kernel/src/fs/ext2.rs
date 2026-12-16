@@ -133,15 +133,23 @@ impl Ext2 {
         self.cache[idx] = CacheBlock { num: n as u32, valid: true, dirty: true, data: data.to_vec() };
     }
 
-    /// Write every dirty cache block back to the disk.
-    fn flush(&mut self) {
+    /// Write every dirty cache block back to the disk; returns the count.
+    fn flush(&mut self) -> usize {
         let bs = self.bs;
+        let mut n = 0;
         for e in self.cache.iter_mut() {
             if e.valid && e.dirty {
                 virtio::write(e.num as u64 * bs as u64, &e.data);
+                let mut back = vec![0u8; bs];
+                virtio::read(e.num as u64 * bs as u64, &mut back);
+                if back != e.data {
+                    crate::println!("rustkernel: dbg: flush blk {} MISMATCH", e.num);
+                }
                 e.dirty = false;
+                n += 1;
             }
         }
+        n
     }
 
     /// The on-disk inode record of `ino` (1-based), parsed.
@@ -343,8 +351,9 @@ pub fn mount() -> Option<InodeRef> {
 }
 
 /// Serialise the whole VFS tree back into the disk through the block cache,
-/// allocating inodes and blocks from the on-disk bitmaps, then flush.
-fn serialise(fs: &mut Ext2) {
+/// allocating inodes and blocks from the on-disk bitmaps, then flush. Returns
+/// the number of blocks written back.
+fn serialise(fs: &mut Ext2) -> usize {
     let bs = fs.bs;
     // Start from the on-disk bitmaps (metadata + pre-existing data blocks).
     let mut bmap = fs.rd_block(fs.bbitmap);
@@ -376,6 +385,19 @@ fn serialise(fs: &mut Ext2) {
         panic!("ext2: out of inodes");
     }
 
+    // Pass 1: give every node its ext2 inode number (keeping existing ones),
+    // so dirents emitted for a parent can reference its children.
+    fn assign(fs: &mut Ext2, imap: &mut Vec<u8>, ino_alloc: &mut u32, node: &InodeRef) {
+        let keep = node.borrow().ext2_ino;
+        let ino = if keep != 0 { keep } else { next_ino(fs, imap, ino_alloc) };
+        imap[ino as usize / 8] |= 1 << (ino as usize % 8);
+        node.borrow_mut().ext2_ino = ino;
+        let kids: Vec<InodeRef> = node.borrow().children.values().cloned().collect();
+        for ch in kids {
+            assign(fs, imap, ino_alloc, &ch);
+        }
+    }
+
     // Write one inode (and its data) into the cache.
     fn write_node(
         fs: &mut Ext2,
@@ -387,10 +409,7 @@ fn serialise(fs: &mut Ext2) {
         parent_ino: u32,
     ) {
         let bs = fs.bs;
-        let keep_ino = node.borrow().ext2_ino;
-        let ino = if keep_ino != 0 { keep_ino } else { next_ino(fs, imap, ino_alloc) };
-        imap[ino as usize / 8] |= 1 << (ino as usize % 8);
-        node.borrow_mut().ext2_ino = ino;
+        let ino = node.borrow().ext2_ino; // assigned by the pass-1 walk
         let is_dir = matches!(node.borrow().kind, InodeKind::Dir);
         let (mode, links, size, direct, nblocks) = {
             let c = node.borrow();
@@ -484,7 +503,7 @@ fn serialise(fs: &mut Ext2) {
                 let chi = ch.borrow();
                 let ftype = if matches!(chi.kind, InodeKind::Dir) { 2 } else { 1 };
                 let rec = align4(DENT_HDR + name.len());
-                emit(&mut blk, &mut pos, name.as_bytes(), chi.ino as u32, ftype, rec);
+                emit(&mut blk, &mut pos, name.as_bytes(), chi.ext2_ino, ftype, rec);
             }
             // Pad the last entry's rec_len to the block end.
             let mut p = 0;
@@ -510,20 +529,26 @@ fn serialise(fs: &mut Ext2) {
         parent_ino: u32,
     ) {
         write_node(fs, bmap, imap, balloc, ino_alloc, node, parent_ino);
-        let kids: Vec<(String, InodeRef)> =
-            node.borrow().children.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (_, ch) in kids {
-            let cin = ch.borrow().ext2_ino; // assigned by write_node above
+        let kids: Vec<InodeRef> = node.borrow().children.values().cloned().collect();
+        for ch in kids {
+            let cin = ch.borrow().ext2_ino;
             walk(fs, bmap, imap, balloc, ino_alloc, &ch, cin);
         }
     }
 
     let root = fs.root.clone();
+    assign(fs, &mut imap, &mut ino_alloc, &root);
     walk(fs, &mut bmap, &mut imap, &mut balloc, &mut ino_alloc, &root, 2);
     // Bitmaps back through the cache.
     fs.wr_block(fs.bbitmap, &bmap);
     fs.wr_block(fs.ibitmap, &imap);
-    fs.flush();
+    fs.flush()
+}
+
+/// The filesystem block size of the mounted ext2 (0 when none is mounted).
+pub fn block_size() -> usize {
+    // SAFETY: single CPU.
+    unsafe { FS.as_ref().map_or(0, |fs| fs.bs) }
 }
 
 /// Flush the mounted ext2 filesystem to its disk.
@@ -531,7 +556,10 @@ pub fn sync_all() {
     // SAFETY: single CPU.
     unsafe {
         if let Some(fs) = FS.as_mut() {
-            serialise(fs);
+            let n = serialise(fs);
+            crate::println!("rustkernel: dbg: sync_all wrote {n} blocks");
+        } else {
+            crate::println!("rustkernel: dbg: sync_all FS=None");
         }
     }
 }

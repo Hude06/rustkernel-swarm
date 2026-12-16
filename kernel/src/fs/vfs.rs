@@ -179,29 +179,24 @@ fn align4(n: usize) -> usize {
 /// last dirent, then grows the used size.
 pub fn ext2_dir_add(parent: &InodeRef, name_len: usize) {
     let rec = align4(8 + name_len);
+    let bs = crate::fs::ext2::block_size();
     let mut p = parent.borrow_mut();
-    if !p.ext2 {
+    if !p.ext2 || bs == 0 {
         return;
     }
-    let cur = p.size.unwrap_or(0);
+    let cur = p.size.unwrap_or(bs);
     if p.ext2_pad >= rec {
-        p.size = Some(cur - p.ext2_pad + rec);
         p.ext2_pad -= rec;
     } else {
-        p.size = Some(cur + rec);
-        p.ext2_pad = 0;
+        p.size = Some(cur + bs);
+        p.ext2_pad = bs - rec;
     }
 }
 
 /// ext4 directory-size bookkeeping: an entry whose name is `name_len` bytes
 /// long was removed from `parent`. ext4 does not re-pad the hole.
-pub fn ext2_dir_rem(parent: &InodeRef, name_len: usize) {
-    let rec = align4(8 + name_len);
-    let mut p = parent.borrow_mut();
-    if !p.ext2 {
-        return;
-    }
-    p.size = Some(p.size.unwrap_or(0).saturating_sub(rec));
+pub fn ext2_dir_rem(_parent: &InodeRef, _name_len: usize) {
+    // ext4 leaves the hole: the directory size does not shrink.
 }
 
 /// The root inode mounted exactly at `path`, if any.
@@ -551,8 +546,9 @@ pub fn mkdir(root: &InodeRef, path: &str) -> Result<(), isize> {
                     let par = cur.borrow();
                     dn.ext2 = par.ext2;
                     if par.ext2 {
-                        dn.size = Some(1024);
-                        dn.ext2_pad = 1024 - 24;
+                        let bs = crate::fs::ext2::block_size();
+                        dn.size = Some(bs);
+                        dn.ext2_pad = bs - 24;
                     }
                 }
                 cur.borrow_mut().children.insert(comp.to_string(), d.clone());
@@ -1167,12 +1163,17 @@ impl WriteFile for OpenFile {
                 if self.flags & O_APPEND != 0 {
                     self.offset = self.inode.borrow().data.len();
                 }
-                let data = &mut self.inode.borrow_mut().data;
-                if self.offset + buf.len() > data.len() {
-                    data.resize(self.offset + buf.len(), 0);
-                }
-                data[self.offset..self.offset + buf.len()].copy_from_slice(buf);
-                self.offset += buf.len();
+                let newlen = {
+                    let data = &mut self.inode.borrow_mut().data;
+                    if self.offset + buf.len() > data.len() {
+                        data.resize(self.offset + buf.len(), 0);
+                    }
+                    data[self.offset..self.offset + buf.len()].copy_from_slice(buf);
+                    self.offset += buf.len();
+                    data.len()
+                };
+                // Linux i_size tracks the written extent end.
+                self.inode.borrow_mut().size = Some(newlen);
                 Ok(buf.len())
             }
         }
